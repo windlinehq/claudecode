@@ -27,6 +27,7 @@ import type {
   ModelInfo,
   ProviderCapabilities,
   ReasoningEffort,
+  SettingsPatch,
   ToolResult,
   TokenUsage,
 } from "@windline/sdk";
@@ -205,6 +206,8 @@ function findStructuredOutputError(result: SDKResultMessage, assistantError?: SD
 export class ClaudeCodeRuntime {
   private context?: PluginContext;
   private config: ClaudeCodeConfig = {};
+  private handoffTokenCapOverride?: number;
+  private acceptingRuns = true;
   private closed = false;
   private modelCache?: { loadedAt: number; authKey: string; models: ModelInfo[] };
   private readonly activeQueries = new Set<Query>();
@@ -223,6 +226,33 @@ export class ClaudeCodeRuntime {
     this.config = context.config as ClaudeCodeConfig;
     this.validateConfig(this.config);
     await this.ensureRuntimeDirectories(context.dataDir);
+  }
+
+  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+    return {
+      handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? 16_000,
+      handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
+      enabled: this.acceptingRuns,
+    };
+  }
+
+  applySettings(patch: SettingsPatch): void {
+    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+      throw new TypeError("Unsupported runtime setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
+      (typeof patch.handoffTokenCap !== "number" || !Number.isSafeInteger(patch.handoffTokenCap) || patch.handoffTokenCap < 1_024 || patch.handoffTokenCap > 64_000)) {
+      throw new TypeError("Invalid handoff token cap.");
+    }
+    if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+      throw new TypeError("Invalid enabled setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap")) {
+      this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
+    }
+    if (Object.hasOwn(patch, "enabled")) {
+      this.acceptingRuns = patch.enabled === undefined ? true : patch.enabled as boolean;
+    }
   }
 
   async close(): Promise<void> {
@@ -448,6 +478,7 @@ export class ClaudeCodeRuntime {
         if (!this.nativeToolNames().length) throw new ClaudeCodeError("permission_denied", "No Claude Code native tools are enabled by provider configuration.");
         this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
       }
+      if (!this.acceptingRuns) throw new ClaudeCodeError("provider_unavailable", "New Claude Code inference runs are disabled in provider settings.");
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
 
       const event: Record<string, unknown> = {
@@ -540,7 +571,7 @@ export class ClaudeCodeRuntime {
         req,
         opts: options,
         config: {
-          ...(this.config.handoffTokenCap === undefined ? {} : { handoffTokenCap: this.config.handoffTokenCap }),
+          handoffTokenCap: this.settingsValues().handoffTokenCap,
           ...(this.config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: this.config.sessionCacheTtlDays }),
         },
       };

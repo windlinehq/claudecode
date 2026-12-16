@@ -2,8 +2,12 @@
   "name": "windline-claudecode",
   "shortname": "claudecode",
   "entry": "src/index.ts",
-  "provides": ["inference@1"],
+  "provides": ["inference@1", "settings@1"],
   "want": ["secret@1"],
+  "permissions": [
+    "settings.providers.windline-claudecode.read",
+    "settings.providers.windline-claudecode.write"
+  ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
