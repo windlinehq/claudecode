@@ -15,6 +15,7 @@
       "apiKeySecret": { "type": "string", "minLength": 1 },
       "apiKey": { "type": "string", "minLength": 1 },
       "baseUrl": { "type": "string", "minLength": 1 },
+      "systemPromptMode": { "type": "string", "enum": ["custom", "claude_code"] },
       "nativeTools": {
         "type": "array",
         "uniqueItems": true,

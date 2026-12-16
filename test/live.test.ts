@@ -152,7 +152,7 @@ test.skipIf(!liveRequested)("manually checks two Haiku turns through Core Agent 
     await cp(join(agentRepo, "windline.json"), join(agent, "windline.json"));
     await cp(join(agentRepo, "src"), join(agent, "src"), { recursive: true });
     await symlink(join(agentRepo, "node_modules"), join(agent, "node_modules"), "dir");
-    await writeFile(join(home, "config.toml"), `[windline-claudecode]\nclaudePath = ${JSON.stringify(claudePath)}\nauthTokenEnv = "ANTHROPIC_AUTH_TOKEN"\nbaseUrl = ${JSON.stringify(baseUrl)}\n`);
+    await writeFile(join(home, "config.toml"), `[windline-claudecode]\nclaudePath = ${JSON.stringify(claudePath)}\nauthTokenEnv = "ANTHROPIC_AUTH_TOKEN"\nbaseUrl = ${JSON.stringify(baseUrl)}\nsystemPromptMode = "claude_code"\n`);
 
     phase = "setting up Agent permissions";
     core = await startCore({ home, log: () => {} });
