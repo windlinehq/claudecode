@@ -59,6 +59,23 @@ function hasToolResult(messages: unknown): boolean {
   });
 }
 
+function hasErrorToolResult(messages: unknown): boolean {
+  if (!Array.isArray(messages)) return false;
+  return messages.some((message) => {
+    if (!message || typeof message !== "object") return false;
+    const content = (message as Record<string, unknown>).content;
+    return Array.isArray(content) && content.some((block) =>
+      block && typeof block === "object" &&
+      (block as Record<string, unknown>).type === "tool_result" &&
+      (block as Record<string, unknown>).is_error === true);
+  });
+}
+
+function replyText(messages: unknown): string {
+  if (hasErrorToolResult(messages)) return "mock safely handled tool failure";
+  return hasToolResult(messages) ? "mock tool completed" : "mock reply";
+}
+
 function sseEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -68,7 +85,7 @@ function responseFrames(request: Record<string, unknown>, id: string): string[] 
   const shouldCallTool = messageText(messages).toLowerCase().includes("call the windline tool") && !hasToolResult(messages);
   const block = shouldCallTool
     ? { type: "tool_use", id: `toolu_${id}`, name: "mcp__windline__echo", input: {} }
-    : { type: "text", text: hasToolResult(messages) ? "mock tool completed" : "mock reply" };
+    : { type: "text", text: replyText(messages) };
   const isTool = block.type === "tool_use";
   const frames = [
     sseEvent("message_start", {
@@ -153,7 +170,7 @@ export async function createMockAnthropicApi(): Promise<MockAnthropicApi> {
         model: body.model,
         content: tool
           ? [{ type: "tool_use", id: `toolu_${id}`, name: "mcp__windline__echo", input: { value: "from mock API" } }]
-          : [{ type: "text", text: hasToolResult(body.messages) ? "mock tool completed" : "mock reply" }],
+          : [{ type: "text", text: replyText(body.messages) }],
         stop_reason: tool ? "tool_use" : "end_turn",
         stop_sequence: null,
         usage: { input_tokens: 12, output_tokens: 3 },

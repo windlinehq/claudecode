@@ -27,19 +27,25 @@ Configure one authentication source in `$WINDLINE_HOME/config.toml`. Claude Code
 
 ```toml
 [windline-claudecode]
-claudePath = "claude" # Optional override; the SDK includes a bundled CLI binary.
+claudePath = "/path/to/claude" # Optional executable override; otherwise claude must be on PATH.
 apiKeyEnv = "ANTHROPIC_API_KEY"
 # For Anthropic auth-token auth, use this instead of apiKeyEnv:
 # authTokenEnv = "ANTHROPIC_AUTH_TOKEN"
 # For Claude Code OAuth, use this instead of apiKeyEnv:
 # oauthTokenEnv = "CLAUDE_CODE_OAUTH_TOKEN"
-# For a compatible Anthropic gateway, add its URL here:
-# baseUrl = "https://gateway.example/v1"
+# For a compatible Anthropic gateway, add its base URL here:
+# baseUrl = "https://gateway.example" # Do not add /v1; Claude Code appends /v1/messages.
 ```
 
-`apiKeyEnv`, `authTokenEnv`, and `oauthTokenEnv` name environment variables. Their values belong in the process environment, not in `config.toml`, and only one of these authentication sources can be configured at a time. `baseUrl` is the gateway URL stored in the plugin table; the provider passes it to Claude Code as `ANTHROPIC_BASE_URL`.
+`apiKeyEnv`, `authTokenEnv`, and `oauthTokenEnv` name environment variables. Put their values in the process environment, not in `config.toml`. Set exactly one authentication field from `oauthTokenEnv`, `authTokenEnv`, `apiKeyEnv`, `apiKeySecret`, or `apiKey`; the provider rejects configurations that set more than one. `apiKeySecret` names a Windline secret, while `apiKey` stores the key directly in Windline configuration. `baseUrl` is passed to Claude Code as `ANTHROPIC_BASE_URL`. Use the gateway's base URL without its Anthropic `/v1` API path so requests go to `/v1/messages` once.
 
-The `login` and `logout` commands start `claude auth` through `claudePath` (or `claude` on `PATH`) and need an installed Claude Code CLI. Inference can use the SDK's bundled binary when `claudePath` is omitted. Login state is stored under `$WINDLINE_HOME/data/windline-claudecode/sessions/claude-home`; these commands do not use the host Claude Code home. Run `login` or `logout` only when you mean to change the provider's isolated login state. The live smoke below uses environment-token auth and never runs either command.
+An installed Claude Code CLI is required for inference and for `login` or `logout`. The provider runs `claudePath` when set, or `claude` from `PATH` otherwise; it does not fall back to a bundled CLI. Login state is stored under `$WINDLINE_HOME/data/windline-claudecode/sessions/claude-home`, separate from the host Claude Code home. The live smoke below uses environment-token auth and never runs either command.
+
+Each inference call sends its new input and optional `systemPrompt` to the SDK. The provider uses a custom system prompt and does not load host Claude settings, `CLAUDE.md` instructions, plugins, skills, or host MCP configuration. For Windline sessions, prior conversation history is rebuilt from the canonical handoff and selected to fit the prompt budget. The default `handoffTokenCap` is 16,000 tokens; older entries may be omitted when the history does not fit.
+
+Claude Code's native automatic and idle compaction are disabled. Long native sessions are not automatically summarized by Claude Code, so a request can reach the model's context limit. Windline handoff history selection does not compact the native transcript.
+
+Claude Code native tools are disabled by default. To allow selected native tools, configure their names in `nativeTools`, request `allowNativeTools` on the inference call, and grant `inference.native_tools.use` to the caller. Windline tools supplied through `tools@1` use the separate MCP bridge and do not require enabling native tools.
 
 Check Core's plugin loading and the available models:
 
@@ -64,9 +70,10 @@ bun ../core/bin/windline.ts plugin claudecode models --json
 
 Core checks permissions at call time. The Agent CLI uses the Core `root` user for commands and the `plugin:windline-agent` principal for delegated Agent and inference calls. Attach the Agent principal to a service user and grant the Agent and provider permissions to that user and `root`:
 
-Run this setup once for each Windline home. First set `WINDLINE_HOME` to the home you intend to use. Save the TypeScript block as `grant-agent-permissions.ts` in this checkout, then run `bun ./grant-agent-permissions.ts` from this repository root. The script refuses to run if `WINDLINE_HOME` is unset, and updates permissions only in that home. It does not change Claude account credentials.
+Run this setup once for each Windline home from this repository root. Set `WINDLINE_HOME` to the home you intend to use, then paste this whole block into your terminal. It refuses to run if `WINDLINE_HOME` is unset and updates permissions only in that home. It does not change Claude account credentials.
 
-```ts
+```sh
+WINDLINE_HOME="$WINDLINE_HOME" bun - <<'TS'
 import { startCore } from "@windline/core";
 
 const home = process.env.WINDLINE_HOME;
@@ -93,6 +100,7 @@ try {
 } finally {
   await core.stop();
 }
+TS
 ```
 
 Select the provider and model when creating a project or session:

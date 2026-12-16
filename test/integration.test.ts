@@ -33,17 +33,21 @@ function driverSource(): string {
       "55555555-5555-4555-8555-555555555555",
       "66666666-6666-4666-8666-666666666666",
     ];
+    const firstRunId = "77777777-7777-4777-8777-777777777777";
+    const secondRunId = "88888888-8888-4888-8888-888888888888";
     let context;
-    function entry(id, seq, role, text) {
+    function entry(id, seq, role, text, originRunId) {
       return {
         id, seq, role, kind: "message", status: "completed",
         parts: [{ type: "text", text }], hash: "fixture-" + id, createdAt: seq,
+        ...(originRunId ? { origin: { provider: providerId, model: modelId, runId: originRunId } } : {}),
       };
     }
-    function handoff(entries, inputId) {
+    function handoff(entries, inputId, runId) {
       return {
         version: 1,
         sessionId,
+        runId,
         target: { provider: providerId, model: modelId },
         entries,
         input: { fromEntryId: inputId },
@@ -64,7 +68,8 @@ function driverSource(): string {
         const call = (method, ...values) => context.scopes.call("inference@1", providerId, method, ...values);
         const capabilities = await call("getCapabilities");
         const models = await call("listModels");
-        if (args[0] === "tools") {
+        if (args[0] === "tools" || args[0] === "throwing-tools") {
+          const throwToolError = args[0] === "throwing-tools";
           const calls = [];
           const events = [];
           const result = await call("run", {
@@ -88,6 +93,7 @@ function driverSource(): string {
               },
               async call(callId, name, input) {
                 calls.push({ callId, name, input });
+                if (throwToolError) throw new Error("PRIVATE_TOOL_ERROR_DETAIL_8b29");
                 return { content: [{ type: "text", text: "echo: " + input.value }] };
               },
             },
@@ -105,19 +111,19 @@ function driverSource(): string {
         const first = await call("run", {
           model: modelId,
           workspaceDir: args[2],
-          handoff: handoff(history, ids[2]),
+          handoff: handoff(history, ids[2], firstRunId),
           allowNativeTools: false,
         });
         const firstNativeSessionId = await nativeSessionId(args[3]);
         const nextHistory = [
           ...history,
-          entry(ids[3], 4, "assistant", first.text),
+          entry(ids[3], 4, "assistant", first.text, firstRunId),
           entry(ids[4], 5, "user", "This is a later message in the same Windline session."),
         ];
         const second = await call("run", {
           model: modelId,
           workspaceDir: args[2],
-          handoff: handoff(nextHistory, ids[4]),
+          handoff: handoff(nextHistory, ids[4], secondRunId),
           allowNativeTools: false,
         });
         const secondNativeSessionId = await nativeSessionId(args[3]);
@@ -237,9 +243,35 @@ async function runCoreCli(home: string, root: string, args: string[], input?: st
 async function runCliOk(home: string, root: string, args: string[], input?: string): Promise<CliResult> {
   const result = await runCoreCli(home, root, args, input);
   expect(result.code).toBe(0);
-  const stderr = result.stderr.replace(/\(node:\d+\) \[CLAUDE_SDK_SETTINGS_ARGV_DEPRECATED\][\s\S]*?warning was created\)\n?/, "").trim();
-  expect(stderr).toBe("");
+  expect(result.stderr.trim()).toBe("");
   return result;
+}
+
+function textFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.flatMap((block) => {
+    if (!block || typeof block !== "object") return [];
+    const item = block as Record<string, unknown>;
+    if (item.type === "text" && typeof item.text === "string") return [item.text];
+    if (item.type === "tool_result") return [textFromContent(item.content)];
+    return [];
+  }).join("\n");
+}
+
+function roleAndText(value: unknown): { role: string; text: string } | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const item = value as Record<string, unknown>;
+  if (typeof item.role !== "string") return undefined;
+  return { role: item.role, text: textFromContent(item.content) };
+}
+
+function messageTexts(messages: unknown): { role: string; text: string }[] {
+  if (!Array.isArray(messages)) return [];
+  return messages.flatMap((message) => {
+    const item = roleAndText(message);
+    return item ? [item] : [];
+  });
 }
 
 function readNativeSessionId(pluginDataDir: string, windlineSessionId: string): Promise<string> {
@@ -302,6 +334,38 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
     expect(output.events.some((event) => event.type === "tool_call_end" && event.mediation === "windline")).toBe(true);
     expect(output.events.some((event) => event.mediation === "native")).toBe(false);
 
+    const requestsBeforeFailure = api.requests.length;
+    expect(await core.runPlugin("integration-driver", ["throwing-tools", env.driverOutput, env.root])).toBe(0);
+    const failedToolOutput = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
+      result: { reason: string; text: string };
+      calls: { callId: string; name: string; input: unknown }[];
+      events: { type: string; mediation?: string; name?: string; result?: { isError?: boolean; errorCode?: string; content?: { type: string; text?: string }[] } }[];
+    };
+    expect(failedToolOutput.result).toMatchObject({ reason: "stop", text: "mock safely handled tool failure" });
+    expect(failedToolOutput.calls).toHaveLength(1);
+    const failedCall = failedToolOutput.events.find((event) => event.type === "tool_call_end" && event.mediation === "windline");
+    expect(failedCall?.result).toMatchObject({
+      isError: true,
+      errorCode: "TOOL_EXECUTION_ERROR",
+      content: [{ type: "text", text: "Tool execution failed." }],
+    });
+    expect(JSON.stringify(failedToolOutput)).not.toContain("PRIVATE_TOOL_ERROR_DETAIL_8b29");
+    const failedToolRequest = api.requests.slice(requestsBeforeFailure).find((request) => {
+      const messages = request.body.messages;
+      return Array.isArray(messages) && messages.some((message) => {
+        if (!message || typeof message !== "object") return false;
+        const content = (message as Record<string, unknown>).content;
+        return Array.isArray(content) && content.some((block) =>
+          block && typeof block === "object" &&
+          (block as Record<string, unknown>).type === "tool_result" &&
+          (block as Record<string, unknown>).is_error === true);
+      });
+    });
+    expect(failedToolRequest).toBeDefined();
+    expect(JSON.stringify(failedToolRequest?.body.messages)).toContain('"is_error":true');
+    expect(JSON.stringify(failedToolRequest?.body.messages)).toContain("Tool execution failed.");
+    expect(JSON.stringify(failedToolRequest?.body.messages)).not.toContain("PRIVATE_TOOL_ERROR_DETAIL_8b29");
+
     expect(api.requests.length).toBeGreaterThanOrEqual(1);
     for (const request of api.requests) {
       expect(request.path?.split("?")[0]).toBe("/v1/messages");
@@ -362,11 +426,31 @@ it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same 
     expect(jsonl[0]?.split(/[\\/]/).at(-1)).toBe(`${nativeSessionId}.jsonl`);
     const transcript = await readFile(jsonl[0]!, "utf8");
     expect(transcript).toContain("windline-history-sentinel-7f4c");
+    const transcriptMessages = transcript.trim().split("\n").map((line) => {
+      const entry: unknown = JSON.parse(line);
+      if (!entry || typeof entry !== "object") return undefined;
+      return roleAndText((entry as Record<string, unknown>).message);
+    }).filter((message): message is { role: string; text: string } => Boolean(message));
+    const transcriptReplyIndexes = transcriptMessages.flatMap((message, index) =>
+      message.role === "assistant" && message.text.includes("mock reply") ? [index] : []);
+    const transcriptLaterUserIndex = transcriptMessages.findIndex((message) =>
+      message.role === "user" && message.text.includes("This is a later message in the same Windline session."));
+    expect(transcriptReplyIndexes).toHaveLength(2);
+    expect(transcriptLaterUserIndex).toBeGreaterThan(transcriptReplyIndexes[0]!);
+    expect(transcriptLaterUserIndex).toBeLessThan(transcriptReplyIndexes[1]!);
+
     expect(api.requests.length).toBe(2);
-    for (const request of api.requests) {
-      const messages = JSON.stringify(request.body.messages);
-      expect(messages.split("windline-history-sentinel-7f4c").length - 1).toBe(1);
-    }
+    const firstRequestMessages = messageTexts(api.requests[0]?.body.messages);
+    const resumedRequestMessages = messageTexts(api.requests[1]?.body.messages);
+    expect(firstRequestMessages.map(({ text }) => text).join("\n").match(/windline-history-sentinel-7f4c/g) ?? []).toHaveLength(1);
+    expect(resumedRequestMessages.map(({ text }) => text).join("\n").match(/windline-history-sentinel-7f4c/g) ?? []).toHaveLength(1);
+    const assistantReplyIndexes = resumedRequestMessages.flatMap((message, index) =>
+      message.role === "assistant" && message.text.includes("mock reply") ? [index] : []);
+    const laterUserIndex = resumedRequestMessages.findIndex((message) =>
+      message.role === "user" && message.text.includes("This is a later message in the same Windline session."));
+    expect(resumedRequestMessages.map(({ text }) => text).join("\n").match(/mock reply/g) ?? []).toHaveLength(1);
+    expect(assistantReplyIndexes).toHaveLength(1);
+    expect(laterUserIndex).toBeGreaterThan(assistantReplyIndexes[0]!);
     expect(api.requests[0]?.body.model).toBe("claude-haiku-5-5");
   } finally {
     await core.stop();
