@@ -35,15 +35,25 @@ apiKeyEnv = "ANTHROPIC_API_KEY"
 # oauthTokenEnv = "CLAUDE_CODE_OAUTH_TOKEN"
 # For a compatible Anthropic gateway, add its base URL here:
 # baseUrl = "https://gateway.example" # Do not add /v1; Claude Code appends /v1/messages.
+# systemPromptMode = "custom" # Default. Use "claude_code" to retain Claude Code's built-in prompt.
 ```
 
 `apiKeyEnv`, `authTokenEnv`, and `oauthTokenEnv` name environment variables. Put their values in the process environment, not in `config.toml`. Set exactly one authentication field from `oauthTokenEnv`, `authTokenEnv`, `apiKeyEnv`, `apiKeySecret`, or `apiKey`; the provider rejects configurations that set more than one. `apiKeySecret` names a Windline secret, while `apiKey` stores the key directly in Windline configuration. `baseUrl` is passed to Claude Code as `ANTHROPIC_BASE_URL`. Use the gateway's base URL without its Anthropic `/v1` API path so requests go to `/v1/messages` once.
 
-An installed Claude Code CLI is required for inference and for `login` or `logout`. The provider runs `claudePath` when set, or `claude` from `PATH` otherwise; it does not fall back to a bundled CLI. Login state is stored under `$WINDLINE_HOME/data/windline-claudecode/sessions/claude-home`, separate from the host Claude Code home. The live smoke below uses environment-token auth and never runs either command.
+The optional `systemPromptMode` setting accepts `custom` or `claude_code` and defaults to `custom`. In `custom` mode, Windline's system prompt replaces Claude Code's built-in prompt. To use the built-in prompt with a gateway, configure `authTokenEnv`, `baseUrl`, and `systemPromptMode = "claude_code"`. Claude Code's prompt remains active and Windline's instructions are appended; the built-in prompt can include workspace context.
 
-Each inference call sends its new input and optional `systemPrompt` to the SDK. The provider uses a custom system prompt and does not load host Claude settings, `CLAUDE.md` instructions, plugins, skills, or host MCP configuration. For Windline sessions, prior conversation history is rebuilt from the canonical handoff and selected to fit the prompt budget. The default `handoffTokenCap` is 16,000 tokens; older entries may be omitted when the history does not fit.
+```toml
+[windline-claudecode]
+authTokenEnv = "ANTHROPIC_AUTH_TOKEN"
+baseUrl = "https://gateway.example"
+systemPromptMode = "claude_code"
+```
 
-Claude Code's native automatic and idle compaction are disabled. Long native sessions are not automatically summarized by Claude Code, so a request can reach the model's context limit. Windline handoff history selection does not compact the native transcript.
+Claude Code CLI version 2.1.327 or newer is required for inference and for `login` or `logout`. The provider runs `claudePath` when set, or `claude` from `PATH` otherwise; it does not fall back to a bundled CLI. Login state is stored under `$WINDLINE_HOME/data/windline-claudecode/sessions/claude-home`, separate from the host Claude Code home. The live smoke below uses environment-token auth and never runs either command.
+
+Each inference call sends its new input and optional `systemPrompt` to the SDK. In the default `custom` mode, the provider uses Windline's prompt and does not load host Claude settings, `CLAUDE.md` instructions, plugins, skills, or host MCP configuration. In `claude_code` mode, it keeps Claude Code's built-in prompt and appends Windline's instructions. For Windline sessions, prior conversation history is rebuilt from the canonical handoff and selected to fit the prompt budget. The default `handoffTokenCap` is 16,000 tokens; older entries may be omitted when the history does not fit.
+
+Claude Code's native automatic and idle compaction are disabled, and this provider does not expose Claude Code's native `/compact` operation. Windline's agent can summarize canonical conversation history for later handoffs, but this does not shrink Claude Code's active native transcript. Long native sessions can still reach the model's context limit.
 
 Claude Code native tools are disabled by default. To allow selected native tools, configure their names in `nativeTools`, request `allowNativeTools` on the inference call, and grant `inference.native_tools.use` to the caller. Windline tools supplied through `tools@1` use the separate MCP bridge and do not require enabling native tools.
 
@@ -64,7 +74,9 @@ bun ../core/bin/windline.ts plugin claudecode logout
 bun ../core/bin/windline.ts plugin claudecode models --json
 ```
 
-`login` and `logout` operate on the provider's isolated Claude config directory. `status --json` and `models --json` print JSON. API key, Anthropic auth-token, and OAuth token environment variables are read by the provider when it starts a Claude Code process.
+For isolated Claude login, leave `oauthTokenEnv`, `authTokenEnv`, `apiKeyEnv`, `apiKeySecret`, and `apiKey` unset. Run `login` and complete Claude Code's interactive authentication. The credentials are stored in the provider's isolated config directory. Run `status --json` to check whether that profile is logged in and see its auth method and expiry. Run `logout` to clear that isolated login.
+
+When an explicit credential source is configured, the provider uses it and disables `login` and `logout`. In that mode, `status --json` reports whether the selected environment variable or Windline secret is available; it does not make an inference request to check whether the credential is accepted. `models --json` requests the model list using the configured credential. API key, Anthropic auth-token, and OAuth token environment variables are read by the provider when it starts a Claude Code process.
 
 ## Run through the Agent CLI
 
@@ -126,7 +138,7 @@ bun test
 bun run typecheck
 ```
 
-The integration tests require an installed Claude Code command on `PATH` and use the real Agent SDK with a local mock Anthropic API. They verify model listing through Core's root plugin command, the Windline MCP tool bridge including its final assistant reply, native tool disabling, handoff history import, native session resume, and Agent CLI send/resume across separate Core processes. These tests make no paid API calls and do not use an account credential. Tests that need Claude Code skip when the command is unavailable.
+The integration tests require Claude Code CLI 2.1.327 or newer on `PATH` and use the real Agent SDK with a local mock Anthropic API. They verify model listing through Core's root plugin command, the Windline MCP tool bridge including its final assistant reply, native tool disabling, handoff history import, native session resume, and Agent CLI send/resume across separate Core processes. These tests make no paid API calls and do not use an account credential. Tests that need Claude Code skip when the command is unavailable.
 
 ## Optional live Haiku smoke test
 
