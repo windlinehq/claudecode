@@ -58,16 +58,16 @@ describe("windline-claudecode CLI", () => {
     capture();
     const calls: string[] = [];
     const run = registerCli(context, {
-      async status() { calls.push("status"); return { signedIn: true, authMethod: "oauth" }; },
+      async status() { calls.push("status"); return { configured: true, source: "oauth-env" }; },
       async login() { calls.push("login"); },
       async logout() { calls.push("logout"); },
       async models() { calls.push("models"); return [model]; },
     });
 
     expect(await run(["status"])).toBe(0);
-    expect(output.stdout.at(-1)).toBe("Signed in to the isolated Claude Code home.");
+    expect(output.stdout.at(-1)).toBe("Claude Code authentication is configured (oauth-env).");
     expect(await run(["status", "--json"])).toBe(0);
-    expect(JSON.parse(output.stdout.at(-1)!)).toEqual({ signedIn: true, authMethod: "oauth" });
+    expect(JSON.parse(output.stdout.at(-1)!)).toEqual({ configured: true, source: "oauth-env" });
     expect(await run(["models"])).toBe(0);
     expect(output.stdout.at(-1)).toBe("claude-haiku-5-5\tClaude Haiku 5.5");
     expect(await run(["models", "--json"])).toBe(0);

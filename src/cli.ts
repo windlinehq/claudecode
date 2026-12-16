@@ -42,12 +42,23 @@ function printStatus(status: unknown, json: boolean): void {
   }
 
   if (status && typeof status === "object" && !Array.isArray(status)) {
-    const signedIn = (status as Record<string, unknown>).signedIn ??
-      (status as Record<string, unknown>).authenticated;
+    const fields = status as Record<string, unknown>;
+    const signedIn = fields.signedIn ?? fields.authenticated;
     if (typeof signedIn === "boolean") {
       console.log(signedIn
         ? "Signed in to the isolated Claude Code home."
         : "Signed out of the isolated Claude Code home.");
+      return;
+    }
+    if (typeof fields.configured === "boolean") {
+      if (fields.configured) {
+        const source = typeof fields.source === "string" ? ` (${fields.source})` : "";
+        console.log(`Claude Code authentication is configured${source}.`);
+      } else if (fields.isolatedLogin === true) {
+        console.log("Signed in to the isolated Claude Code home.");
+      } else {
+        console.log("Claude Code authentication is not configured.");
+      }
       return;
     }
   }

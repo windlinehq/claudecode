@@ -1,0 +1,368 @@
+import { afterEach, expect, it } from "bun:test";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { startCore } from "@windline/core";
+import type { ModelInfo } from "@windline/sdk";
+import { createMockAnthropicApi } from "./fixtures/mock-anthropic.js";
+
+const repoRoot = resolve(import.meta.dir, "..");
+const agentRepo = resolve(repoRoot, "../agent");
+const coreCli = resolve(repoRoot, "../core/bin/windline.ts");
+const claudePath = Bun.which("claude");
+const activeRoots: string[] = [];
+
+afterEach(async () => {
+  for (const root of activeRoots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+function driverSource(): string {
+  return `
+    import { createHash } from "node:crypto";
+    import { readFile } from "node:fs/promises";
+    import { join } from "node:path";
+    const providerId = "windline-claudecode";
+    const modelId = "claude-haiku-5-5";
+    const sessionId = "11111111-1111-4111-8111-111111111111";
+    const ids = [
+      "22222222-2222-4222-8222-222222222222",
+      "33333333-3333-4333-8333-333333333333",
+      "44444444-4444-4444-8444-444444444444",
+      "55555555-5555-4555-8555-555555555555",
+      "66666666-6666-4666-8666-666666666666",
+    ];
+    let context;
+    function entry(id, seq, role, text) {
+      return {
+        id, seq, role, kind: "message", status: "completed",
+        parts: [{ type: "text", text }], hash: "fixture-" + id, createdAt: seq,
+      };
+    }
+    function handoff(entries, inputId) {
+      return {
+        version: 1,
+        sessionId,
+        target: { provider: providerId, model: modelId },
+        entries,
+        input: { fromEntryId: inputId },
+        tools: [],
+      };
+    }
+    async function nativeSessionId() {
+      const key = createHash("sha256").update(sessionId, "utf8").digest("hex");
+      const record = JSON.parse(await readFile(join(context.dataDir, "sessions", key + ".json"), "utf8"));
+      return record.nativeSessionId;
+    }
+    export default {
+      async init(value) { context = value; },
+      async run({ args }) {
+        const scope = context.scope("inference@1");
+        const capabilities = await scope.call("getCapabilities");
+        const models = await scope.call("listModels");
+        if (args[0] === "tools") {
+          const calls = [];
+          const events = [];
+          const result = await scope.call("run", {
+            model: modelId,
+            workspaceDir: args[2],
+            messages: [{ id: ids[0], role: "user", parts: [{ type: "text", text: "Please call the Windline tool." }] }],
+            allowNativeTools: false,
+          }, {
+            tools: {
+              list() {
+                return [{
+                  name: "echo",
+                  description: "Return the supplied test value.",
+                  inputSchema: {
+                    type: "object",
+                    properties: { value: { type: "string" } },
+                    required: ["value"],
+                    additionalProperties: false,
+                  },
+                }];
+              },
+              async call(callId, name, input) {
+                calls.push({ callId, name, input });
+                return { content: [{ type: "text", text: "echo: " + input.value }] };
+              },
+            },
+            onEvent(event) { events.push(event); },
+          });
+          await Bun.write(args[1], JSON.stringify({ capabilities, models, result, calls, events }));
+          return 0;
+        }
+
+        const history = [
+          entry(ids[0], 1, "user", "Remember this imported phrase: windline-history-sentinel-7f4c."),
+          entry(ids[1], 2, "assistant", "I will remember the imported phrase."),
+          entry(ids[2], 3, "user", "Continue from the imported conversation."),
+        ];
+        const first = await scope.call("run", {
+          model: modelId,
+          workspaceDir: args[2],
+          handoff: handoff(history, ids[2]),
+          allowNativeTools: false,
+        });
+        const firstNativeSessionId = await nativeSessionId();
+        const nextHistory = [
+          ...history,
+          entry(ids[3], 4, "assistant", first.text),
+          entry(ids[4], 5, "user", "This is a later message in the same Windline session."),
+        ];
+        const second = await scope.call("run", {
+          model: modelId,
+          workspaceDir: args[2],
+          handoff: handoff(nextHistory, ids[4]),
+          allowNativeTools: false,
+        });
+        const secondNativeSessionId = await nativeSessionId();
+        await Bun.write(args[1], JSON.stringify({ capabilities, models, first, second, firstNativeSessionId, secondNativeSessionId }));
+        return 0;
+      },
+    };
+  `;
+}
+
+async function createTestHome(options: {
+  baseUrl: string;
+  apiKey: string;
+  includeAgent?: boolean;
+}): Promise<{ root: string; home: string; driverOutput: string }> {
+  if (!claudePath) throw new Error("The integration test needs the installed claude command.");
+  const root = await mkdtemp(join(tmpdir(), "windline-claudecode-integration-"));
+  activeRoots.push(root);
+  const home = join(root, "home");
+  const plugins = join(home, "plugins");
+  const claudecode = join(plugins, "windline-claudecode");
+  const driver = join(plugins, "integration-driver");
+  await mkdir(claudecode, { recursive: true });
+  await mkdir(driver, { recursive: true });
+  await cp(join(repoRoot, "windline.json"), join(claudecode, "windline.json"));
+  await cp(join(repoRoot, "src"), join(claudecode, "src"), { recursive: true });
+  await symlink(join(repoRoot, "node_modules"), join(claudecode, "node_modules"), "dir");
+  await writeFile(join(home, "config.toml"), `[windline-claudecode]\nbaseUrl = ${JSON.stringify(options.baseUrl)}\napiKey = ${JSON.stringify(options.apiKey)}\nclaudePath = ${JSON.stringify(claudePath)}\n`);
+  await writeFile(join(driver, "windline.json"), JSON.stringify({
+    name: "integration-driver",
+    entry: "driver.ts",
+    require: ["inference@1"],
+  }));
+  await writeFile(join(driver, "driver.ts"), driverSource());
+  await symlink(join(repoRoot, "node_modules"), join(driver, "node_modules"), "dir");
+
+  if (options.includeAgent) {
+    const agent = join(plugins, "windline-agent");
+    await mkdir(agent, { recursive: true });
+    await cp(join(agentRepo, "windline.json"), join(agent, "windline.json"));
+    await cp(join(agentRepo, "src"), join(agent, "src"), { recursive: true });
+    await symlink(join(agentRepo, "node_modules"), join(agent, "node_modules"), "dir");
+  }
+  const core = await startCore({ home, log: () => {} });
+  try {
+    const serviceId = "claudecode-integration-driver";
+    const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
+    core.permissions.attachPrincipal("plugin:integration-driver", service.id);
+    for (const permission of ["inference.run", "inference.providers.windline-claudecode.run"]) {
+      core.permissions.grantUserPermission(service.id, permission);
+    }
+  } finally {
+    await core.stop();
+  }
+  return { root, home, driverOutput: join(root, "driver-result.json") };
+}
+
+async function grantAgentPermissions(home: string): Promise<void> {
+  const core = await startCore({ home, log: () => {} });
+  try {
+    const serviceId = "claudecode-integration-agent";
+    const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
+    core.permissions.attachPrincipal("plugin:windline-agent", service.id);
+    for (const permission of [
+      "agent.projects.read",
+      "agent.projects.write",
+      "agent.sessions.create",
+      "agent.sessions.*",
+      "inference.models.read",
+      "inference.run",
+      "inference.providers.windline-claudecode.run",
+    ]) {
+      core.permissions.grantUserPermission(service.id, permission);
+      core.permissions.grantUserPermission("root", permission);
+    }
+  } finally {
+    await core.stop();
+  }
+}
+
+type CliResult = { code: number | null; stdout: string; stderr: string };
+
+async function runCoreCli(home: string, root: string, args: string[], input?: string): Promise<CliResult> {
+  return await new Promise((resolveResult, reject) => {
+    const child = spawn(process.execPath, [coreCli, ...args], {
+      cwd: agentRepo,
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: root,
+        WINDLINE_HOME: home,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", (code) => resolveResult({ code, stdout, stderr }));
+    child.stdin.end(input ?? "");
+  });
+}
+
+async function runCliOk(home: string, root: string, args: string[], input?: string): Promise<CliResult> {
+  const result = await runCoreCli(home, root, args, input);
+  expect(result).toMatchObject({ code: 0, stderr: "" });
+  return result;
+}
+
+function readNativeSessionId(pluginDataDir: string, windlineSessionId: string): Promise<string> {
+  const key = createHash("sha256").update(windlineSessionId, "utf8").digest("hex");
+  return readFile(join(pluginDataDir, "sessions", `${key}.json`), "utf8").then((contents) => {
+    const value: unknown = JSON.parse(contents);
+    if (!value || typeof value !== "object" || typeof (value as Record<string, unknown>).nativeSessionId !== "string") {
+      throw new Error("Claude Code plugin session cache has no nativeSessionId.");
+    }
+    return (value as Record<string, string>).nativeSessionId;
+  });
+}
+
+it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against a local Anthropic API", async () => {
+  const api = await createMockAnthropicApi();
+  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" });
+  const core = await startCore({ home: env.home, log: () => {} });
+  try {
+    expect(core.plugins.map(({ manifest }) => manifest.name)).toContain("windline-claudecode");
+    expect(core.providers("inference@1")).toContain("windline-claudecode");
+    const modelOutput = [] as string[];
+    const originalLog = console.log;
+    console.log = (...values: unknown[]) => { modelOutput.push(values.map(String).join(" ")); };
+    try {
+      expect(await core.runPlugin("windline-claudecode", ["models", "--json"])).toBe(0);
+    } finally {
+      console.log = originalLog;
+    }
+    const models = JSON.parse(modelOutput.join("\n")) as ModelInfo[];
+    expect(models).toContainEqual(expect.objectContaining({ provider: "windline-claudecode", id: "claude-haiku-5-5" }));
+
+    expect(await core.runPlugin("integration-driver", ["tools", env.driverOutput, env.root])).toBe(0);
+    const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
+      capabilities: { canDisableNativeTools: boolean; nativeToolsDisabled: boolean; unmediatedNativeTools: unknown[] };
+      models: ModelInfo[];
+      result: { reason: string; text: string };
+      calls: { callId: string; name: string; input: unknown }[];
+      events: { type: string; mediation?: string; name?: string }[];
+    };
+    expect(output.capabilities).toMatchObject({
+      canDisableNativeTools: true,
+      nativeToolsDisabled: true,
+      unmediatedNativeTools: [],
+    });
+    expect(output.models).toContainEqual(expect.objectContaining({ id: "claude-haiku-5-5" }));
+    expect(output.result).toMatchObject({ reason: "stop", text: "mock tool completed" });
+    expect(output.calls).toHaveLength(1);
+    expect(output.calls[0]).toMatchObject({ name: "echo", input: { value: "from mock API" } });
+    expect(output.events.some((event) => event.type === "tool_call_start" && event.mediation === "windline")).toBe(true);
+
+    expect(api.requests.length).toBeGreaterThanOrEqual(2);
+    for (const request of api.requests) {
+      expect(request.path).toBe("/v1/messages");
+      expect(request.headers["x-api-key"]).toBe("windline-test-api-key");
+      expect(request.headers.authorization).toBeUndefined();
+      expect(JSON.stringify(request.body)).not.toContain(join(homedir(), ".claude"));
+    }
+    const firstTools = api.requests[0]?.body.tools as { name?: string }[] | undefined;
+    expect(firstTools?.map(({ name }) => name)).toContain("mcp__windline__echo");
+    expect(firstTools?.map(({ name }) => name)).not.toEqual(expect.arrayContaining(["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Task"]));
+  } finally {
+    await core.stop();
+    await api.close();
+  }
+});
+
+it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same Claude UUID", async () => {
+  const api = await createMockAnthropicApi();
+  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" });
+  const core = await startCore({ home: env.home, log: () => {} });
+  try {
+    const plugin = core.plugins.find(({ manifest }) => manifest.name === "windline-claudecode");
+    if (!plugin) throw new Error("Core did not load windline-claudecode.");
+    expect(await core.runPlugin("integration-driver", ["handoff", env.driverOutput, env.root])).toBe(0);
+    const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
+      capabilities: { nativeToolsDisabled: boolean };
+      first: { reason: string; text: string };
+      second: { reason: string; text: string };
+      firstNativeSessionId: string;
+      secondNativeSessionId: string;
+    };
+    expect(output.capabilities.nativeToolsDisabled).toBe(true);
+    expect(output.first.reason).toBe("stop");
+    expect(output.second.reason).toBe("stop");
+    expect(output.secondNativeSessionId).toBe(output.firstNativeSessionId);
+
+    const nativeSessionId = await readNativeSessionId(plugin.dataDir, "11111111-1111-4111-8111-111111111111");
+    expect(nativeSessionId).toMatch(/^[0-9a-f-]{36}$/i);
+    const configDir = join(plugin.dataDir, "sessions", "claude-home");
+    const jsonl: string[] = [];
+    async function visit(directory: string): Promise<void> {
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        if (entry.isDirectory()) await visit(path);
+        else if (entry.name.endsWith(".jsonl")) jsonl.push(path);
+      }
+    }
+    await visit(configDir);
+    expect(jsonl).toHaveLength(1);
+    expect(jsonl[0]?.split(/[\\/]/).at(-1)).toBe(`${nativeSessionId}.jsonl`);
+    const transcript = await readFile(jsonl[0]!, "utf8");
+    expect(transcript).toContain("windline-history-sentinel-7f4c");
+    expect(api.requests.length).toBe(2);
+    expect(api.requests[0]?.body.model).toBe("claude-haiku-5-5");
+  } finally {
+    await core.stop();
+    await api.close();
+  }
+});
+
+it.skipIf(!claudePath)("Agent CLI sends and resumes a session in separate Core processes", async () => {
+  const api = await createMockAnthropicApi();
+  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key", includeAgent: true });
+  await grantAgentPermissions(env.home);
+  try {
+    const createdProject = await runCliOk(env.home, env.root, [
+      "plugin", "agent", "project", "create", "--name", "claudecode-integration",
+      "--workspace", env.root, "--provider", "windline-claudecode", "--model", "claude-haiku-5-5", "--json",
+    ]);
+    const project = JSON.parse(createdProject.stdout) as { id: string };
+    const createdSession = await runCliOk(env.home, env.root, [
+      "plugin", "agent", "session", "create", "--project", project.id, "--title", "Claude Code CLI integration", "--json",
+    ]);
+    const session = JSON.parse(createdSession.stdout) as { id: string };
+    const first = await runCliOk(env.home, env.root, [
+      "plugin", "agent", "session", "send", session.id, "Remember this process boundary marker: process-session-marker-51a8.", "--json",
+    ]);
+    expect(JSON.parse(first.stdout)).toMatchObject({ sessionId: session.id, outcome: "completed", text: "mock reply" });
+
+    const pluginDataDir = join(env.home, "data", "windline-claudecode");
+    const sessionIdAfterSend = await readNativeSessionId(pluginDataDir, session.id);
+    const resumed = await runCliOk(env.home, env.root, [
+      "plugin", "agent", "session", "resume", session.id, "--json",
+    ], "Continue from the previous process.\n");
+    expect(JSON.parse(resumed.stdout)).toMatchObject({ sessionId: session.id, outcome: "completed", text: "mock reply" });
+    const sessionIdAfterResume = await readNativeSessionId(pluginDataDir, session.id);
+    expect(sessionIdAfterResume).toBe(sessionIdAfterSend);
+    expect(api.requests).toHaveLength(2);
+    expect(JSON.stringify(api.requests[1]?.body.messages)).toContain("process-session-marker-51a8");
+    expect(api.requests.every((request) => request.body.model === "claude-haiku-5-5")).toBe(true);
+  } finally {
+    await api.close();
+  }
+});
