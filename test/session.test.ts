@@ -550,6 +550,41 @@ describe("prepareTurn", () => {
     await resumed.close();
   });
 
+  test("keeps the committed cache when preflight history budgeting fails before native work", async () => {
+    const root = await makeRoot();
+    const old = entry("preflight-cache-old", "user", "old context");
+    const first = entry("preflight-cache-first", "user", "first prompt", { seq: 2 });
+    const initial = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      req: request(handoff([old, first], first.id, "preflight-cache-run-1")),
+      opts: {},
+    });
+    await initial.commit(initial.resume!);
+    await initial.close();
+    const cache = new SessionCache(root);
+    const before = await cache.get("windline/session:unsafe/path");
+
+    const foreign = entry("preflight-cache-foreign", "assistant", "foreign context", {
+      seq: 3,
+      origin: { provider: "windline-codex", model: "gpt-test" },
+    });
+    const current = entry("preflight-cache-current", "user", "continue", { seq: 4 });
+    const overflow = handoff([old, first, foreign, current], current.id, "preflight-cache-run-2");
+    overflow.estimates = { inputTokens: 120_000 };
+    await expect(prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      req: request(overflow),
+      opts: {},
+    })).rejects.toMatchObject({ code: "context_overflow" });
+
+    expect(await cache.get(overflow.sessionId)).toEqual(before);
+    expect(await readFile(nativeSessionPath(root, before!.nativeSessionId), "utf8")).toContain("old context");
+  });
+
   test("defaults prompt mode to custom and prevents cache reuse across prompt modes", async () => {
     const root = await makeRoot();
     const old = entry("prompt-mode-old", "user", "old context");
