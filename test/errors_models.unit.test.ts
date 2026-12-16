@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { Options, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { toInferenceError, errorForSdkFailure, isResumeFailure, ClaudeCodeError } from "../src/errors.js";
 import { fetchModels, mapModels, type QueryFactory } from "../src/models.js";
-import { normalizeOutputSchema, validateRequest } from "../src/validation.js";
+import { compileSchema, normalizeOutputSchema, validateRequest } from "../src/validation.js";
 
 const sdkModels = [{ value: "claude-sonnet-5", displayName: "Claude Sonnet", supportedEffortLevels: ["low", "high"] }];
 
@@ -107,6 +107,69 @@ describe("Claude Code model catalog and errors", () => {
     expect(Object.hasOwn(normalized, "$defs")).toBe(false);
     expect(() => normalizeOutputSchema({ type: "object", dependentSchemas: { item: true } })).toThrow();
     expect(() => normalizeOutputSchema({ type: "object", unevaluatedProperties: false })).toThrow();
+  });
+
+  it("rewrites nested $defs pointers while preserving properties and escaped map names", () => {
+    const normalized = normalizeOutputSchema({
+      type: "object",
+      properties: {
+        "$defs": { type: "object" },
+        item: { $defs: { "part/name": { type: "string" } } },
+        nestedRef: { $ref: "#/properties/item/$defs/part~1name" },
+        propertyRef: { $ref: "#/properties/$defs" },
+      },
+    });
+
+    expect(normalized.properties).toMatchObject({
+      item: { definitions: { "part/name": { type: "string" } } },
+      nestedRef: { $ref: "#/properties/item/definitions/part~1name" },
+      propertyRef: { $ref: "#/properties/$defs" },
+    });
+    const validate = compileSchema(normalized);
+    expect(validate({ "$defs": {}, item: {}, nestedRef: "ok", propertyRef: {} })).toBe(true);
+    expect(validate({ "$defs": {}, item: {}, nestedRef: 4, propertyRef: {} })).toBe(false);
+  });
+
+  it("compares normalized $defs and definitions entries before rejecting conflicts", () => {
+    const normalized = normalizeOutputSchema({
+      $defs: {
+        item: {
+          $defs: { inner: { type: "string" } },
+          properties: { "$defs": { type: "number" } },
+          $ref: "#/$defs/item/$defs/inner",
+        },
+      },
+      definitions: {
+        item: {
+          definitions: { inner: { type: "string" } },
+          properties: { "$defs": { type: "number" } },
+          $ref: "#/definitions/item/definitions/inner",
+        },
+      },
+    });
+
+    expect(normalized.definitions).toMatchObject({
+      item: {
+        definitions: { inner: { type: "string" } },
+        properties: { "$defs": { type: "number" } },
+        $ref: "#/definitions/item/definitions/inner",
+      },
+    });
+    expect(() => normalizeOutputSchema({
+      $defs: { shared: { type: "string" } },
+      definitions: { shared: { type: "number" } },
+    })).toThrow("conflicting $defs and definitions");
+  });
+
+  it("rejects malformed tool registries as invalid requests", () => {
+    const request = {
+      model: "claude-haiku-5-5",
+      messages: [{ id: "input", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    };
+    expect(() => validateRequest(request, { tools: { list: undefined, call: async () => ({ content: [] }) } as never }))
+      .toThrow("inference request is malformed");
+    expect(() => validateRequest(request, { tools: { list: () => { throw new Error("bad registry"); }, call: async () => ({ content: [] }) } }))
+      .toThrow("inference request is malformed");
   });
 
   it("accepts a caller-provided system prompt hash without imposing an adapter format", () => {

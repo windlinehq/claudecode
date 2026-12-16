@@ -36,7 +36,7 @@ import { type AuthResolution, type ClaudeCodeConfig, minimalEnvironment, resolve
 import { ClaudeCodeError, errorForSdkFailure, isResumeFailure, toInferenceError } from "./errors.js";
 import { fetchModels, type QueryFactory } from "./models.js";
 import { makeToolServer, windlineToolNames } from "./tools.js";
-import { compileSchema, isObject, normalizeOutputSchema, validateRequest } from "./validation.js";
+import { compileSchema, isObject, normalizeOutputSchema, readToolSpecs, validateRequest } from "./validation.js";
 
 const PROVIDER = "windline-claudecode";
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
@@ -57,6 +57,7 @@ type QueryAttempt = {
 type AttemptResult = {
   result: InferenceRunResult;
   nativeSessionId?: string;
+  contextWindow?: number;
 };
 
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
@@ -87,6 +88,37 @@ function requestMessage(content: string | MessageParam["content"]): AsyncIterabl
 
 function usageNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function isContextWindow(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+function sdkContextWindow(result: SDKResultMessage, requestedModel: string, model: ModelInfo | undefined): number | undefined {
+  if (!isObject(result.modelUsage)) return undefined;
+  const identifiers = [...new Set([
+    requestedModel,
+    model?.id,
+    typeof model?.metadata?.resolvedModel === "string" ? model.metadata.resolvedModel : undefined,
+  ].filter((value): value is string => typeof value === "string" && value.length > 0).map((value) => value.trim().toLowerCase()))];
+  const rows = Object.entries(result.modelUsage as Record<string, unknown>);
+  // Resolve one exact or canonical row; other rows can belong to SDK subagents.
+  for (const identifier of identifiers) {
+    const direct = rows.filter(([key]) => key.trim().toLowerCase() === identifier);
+    if (direct.length === 1) {
+      const value = isObject(direct[0]![1]) ? direct[0]![1].contextWindow : undefined;
+      if (isContextWindow(value)) return value;
+    }
+    if (direct.length > 1) return undefined;
+    const aliases = rows.filter(([, usage]) => isObject(usage) &&
+      typeof usage.canonicalModel === "string" && usage.canonicalModel.trim().toLowerCase() === identifier);
+    if (aliases.length === 1) {
+      const value = isObject(aliases[0]![1]) ? aliases[0]![1].contextWindow : undefined;
+      if (isContextWindow(value)) return value;
+    }
+    if (aliases.length > 1) return undefined;
+  }
+  return undefined;
 }
 
 function usageFromRaw(raw: unknown, lastContextTokens?: number): TokenUsage | undefined {
@@ -344,7 +376,7 @@ export class ClaudeCodeRuntime {
     if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
     try {
       this.requireReady();
-      const toolSpecs = options.tools?.list() ?? [];
+      const toolSpecs = readToolSpecs(options.tools);
       const validatedOptions: InferenceRunOptions = options.tools
         ? { ...eventOptions, tools: { list: () => toolSpecs, call: options.tools.call.bind(options.tools) } }
         : eventOptions;
@@ -455,7 +487,7 @@ export class ClaudeCodeRuntime {
       let attemptResult: AttemptResult;
       const resumeProgress = { hasOutputOrToolCall: false };
       try {
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, resumeProgress, toolSpecs);
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, resumeProgress, toolSpecs, model);
       } catch (error) {
         if (!attempt.resume || controller.signal.aborted || !isResumeFailure(error)) throw error;
         if (resumeProgress.hasOutputOrToolCall) {
@@ -463,12 +495,12 @@ export class ClaudeCodeRuntime {
         }
         const fallback = await prepared.fallback();
         attempt = { content: fallback.content, ...(fallback.sessionId ? { sessionId: fallback.sessionId } : {}) };
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs);
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs, model);
       }
 
       if (attemptResult.result.reason === "stop" || attemptResult.result.reason === "length") {
         const nativeId = attemptResult.nativeSessionId ?? attempt.resume ?? attempt.sessionId;
-        if (nativeId) await prepared.commit(nativeId, attemptResult.result.usage?.contextTokens);
+        if (nativeId) await prepared.commit(nativeId, attemptResult.result.usage?.contextTokens, attemptResult.contextWindow);
       }
       return attemptResult.result;
     } finally {
@@ -496,6 +528,7 @@ export class ClaudeCodeRuntime {
     outputValidator: ((value: unknown) => boolean) | undefined,
     progress: { hasOutputOrToolCall: boolean },
     toolSpecs: readonly InferenceToolSpec[],
+    modelInfo: ModelInfo | undefined,
   ): Promise<AttemptResult> {
     if (signal.aborted) return { result: { reason: "cancelled", text: "" } };
     const allowedNativeTools = req.allowNativeTools === true ? this.config.nativeTools ?? [] : [];
@@ -597,8 +630,9 @@ export class ClaudeCodeRuntime {
         : undefined;
       const mapped = errorForSdkFailure({
         code: (typeof resultFields.startup_failure_reason === "string" ? resultFields.startup_failure_reason : undefined) ??
+          sdkAssistantError ??
           (typeof resultFields.terminal_reason === "string" ? resultFields.terminal_reason : undefined) ??
-          sdkAssistantError ?? (sdkResult.subtype === "success" ? "unknown" : sdkResult.subtype),
+          (sdkResult.subtype === "success" ? "unknown" : sdkResult.subtype),
         status: resultStatus,
         message: findStructuredOutputError(sdkResult, sdkAssistantErrorMessage),
         signalAborted: signal.aborted,
@@ -648,7 +682,12 @@ export class ClaudeCodeRuntime {
       ...(structuredOutput === undefined ? {} : { structuredOutput }),
       ...(usage ? { usage } : {}),
     };
-    return { result, ...(nativeSessionId ? { nativeSessionId } : {}) };
+    const contextWindow = sdkContextWindow(sdkResult, req.model, modelInfo);
+    return {
+      result,
+      ...(nativeSessionId ? { nativeSessionId } : {}),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+    };
   }
 
   private handleStreamEvent(message: SDKPartialAssistantMessage, text: string[], reasoning: string[], callback: InferenceRunOptions["onEvent"]): void {

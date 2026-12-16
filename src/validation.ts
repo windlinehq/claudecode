@@ -122,12 +122,26 @@ function validateToolSpecs(value: unknown): asserts value is InferenceToolSpec[]
   }
 }
 
+/** Read and validate a caller supplied tool registry before invoking it elsewhere. */
+export function readToolSpecs(value: unknown): InferenceToolSpec[] {
+  if (value === undefined) return [];
+  if (!isObject(value) || typeof value.list !== "function" || typeof value.call !== "function") invalidRequest();
+  let specs: unknown;
+  try {
+    specs = value.list.call(value);
+  } catch {
+    invalidRequest();
+  }
+  if (!Array.isArray(specs)) invalidRequest();
+  return specs as InferenceToolSpec[];
+}
+
 function validateHandoffPart(part: unknown): part is HandoffEntryPart {
   validateMessagePart(part, true);
   return true;
 }
 
-function validateHandoff(value: unknown, options: InferenceRunOptions): void {
+function validateHandoff(value: unknown, options: InferenceRunOptions, toolSpecs: InferenceToolSpec[]): void {
   if (!isObject(value) || value.version !== 1 || !isString(value.sessionId) || !Array.isArray(value.entries) || !Array.isArray(value.tools)) invalidRequest();
   if (!isObject(value.target) || !isString(value.target.provider) || !isString(value.target.model)) invalidRequest();
   if (value.target.effort !== undefined && !EFFORTS.includes(value.target.effort as (typeof EFFORTS)[number])) invalidRequest();
@@ -173,9 +187,9 @@ function validateHandoff(value: unknown, options: InferenceRunOptions): void {
     ids.add(entry.id);
     previousSeq = entry.seq as number;
   }
-  if (inputIndex !== value.entries.length - 1) invalidRequest();
+  if (inputIndex < 0) invalidRequest();
   if (attachmentRefs && typeof options.attachments?.read !== "function") invalidRequest();
-  if (value.tools.length > 0 && (!options.tools || typeof options.tools.call !== "function" || options.tools.list().length === 0)) invalidRequest();
+  if (value.tools.length > 0 && (!options.tools || typeof options.tools.call !== "function" || toolSpecs.length === 0)) invalidRequest();
 }
 
 function validatePlainMessages(value: unknown): void {
@@ -194,6 +208,8 @@ function validatePlainMessages(value: unknown): void {
 
 export function validateRequest(value: unknown, options: InferenceRunOptions = {}): asserts value is InferenceRunRequest {
   if (!isObject(value) || !isString(value.model) || !value.model.trim()) invalidRequest();
+  const toolSpecs = readToolSpecs(options.tools);
+  validateToolSpecs(toolSpecs);
   if (Boolean(value.messages) === Boolean(value.handoff)) invalidRequest();
   if (value.effort !== undefined && !EFFORTS.includes(value.effort as (typeof EFFORTS)[number])) invalidRequest();
   if (value.maxOutputTokens !== undefined && (!Number.isSafeInteger(value.maxOutputTokens) || (value.maxOutputTokens as number) < 1)) invalidRequest();
@@ -206,11 +222,7 @@ export function validateRequest(value: unknown, options: InferenceRunOptions = {
   }
   if (options.attachments !== undefined && typeof options.attachments.read !== "function") invalidRequest();
   if (value.messages !== undefined) validatePlainMessages(value.messages);
-  if (value.handoff !== undefined) validateHandoff(value.handoff, options);
-  if (options.tools !== undefined) {
-    if (typeof options.tools.list !== "function" || typeof options.tools.call !== "function") invalidRequest();
-    validateToolSpecs(options.tools.list());
-  }
+  if (value.handoff !== undefined) validateHandoff(value.handoff, options, toolSpecs);
   if (value.outputSchema !== undefined) {
     if (!isObject(value.outputSchema)) invalidRequest();
     compileSchema(value.outputSchema);
@@ -227,11 +239,6 @@ export function compileSchema(schema: Record<string, unknown>): (value: unknown)
   }
 }
 
-function rewriteDefinitionsRef(ref: string): string {
-  const prefix = "#/$defs/";
-  return ref.startsWith(prefix) ? `#/definitions/${ref.slice(prefix.length)}` : ref;
-}
-
 const SCHEMA_MAP_KEYWORDS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
 const SCHEMA_SINGLE_KEYWORDS = new Set([
   "items",
@@ -240,8 +247,74 @@ const SCHEMA_SINGLE_KEYWORDS = new Set([
 ]);
 const SCHEMA_ARRAY_KEYWORDS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
 
-function normalizeSchemaNode(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(normalizeSchemaNode);
+function decodePointerSegment(value: string): string {
+  return value.replace(/~1/g, "/").replace(/~0/g, "~");
+}
+
+function rewriteDefinitionsRef(ref: string, root: unknown): string {
+  if (!ref.startsWith("#/")) return ref;
+  const segments = ref.slice(2).split("/");
+  const rewritten: string[] = [];
+  let current = root;
+  for (let index = 0; index < segments.length;) {
+    if (!isObject(current)) {
+      rewritten.push(...segments.slice(index));
+      break;
+    }
+    const keyword = decodePointerSegment(segments[index]!);
+    if (SCHEMA_MAP_KEYWORDS.has(keyword)) {
+      rewritten.push(keyword === "$defs" ? "definitions" : segments[index]!);
+      index += 1;
+      if (index >= segments.length) break;
+      const map = current[keyword];
+      const name = decodePointerSegment(segments[index]!);
+      rewritten.push(segments[index]!);
+      current = isObject(map) ? map[name] : undefined;
+      index += 1;
+      continue;
+    }
+    if (SCHEMA_SINGLE_KEYWORDS.has(keyword)) {
+      rewritten.push(segments[index]!);
+      current = current[keyword];
+      index += 1;
+      continue;
+    }
+    if (SCHEMA_ARRAY_KEYWORDS.has(keyword)) {
+      rewritten.push(segments[index]!);
+      index += 1;
+      if (index >= segments.length) break;
+      const itemIndex = Number(decodePointerSegment(segments[index]!));
+      rewritten.push(segments[index]!);
+      current = Array.isArray(current[keyword]) && Number.isSafeInteger(itemIndex) ? current[keyword][itemIndex] : undefined;
+      index += 1;
+      continue;
+    }
+    if (keyword === "dependencies") {
+      rewritten.push(segments[index]!);
+      index += 1;
+      if (index >= segments.length) break;
+      const dependency = isObject(current.dependencies) ? current.dependencies[decodePointerSegment(segments[index]!)] : undefined;
+      rewritten.push(segments[index]!);
+      current = isObject(dependency) ? dependency : undefined;
+      index += 1;
+      continue;
+    }
+    rewritten.push(...segments.slice(index));
+    break;
+  }
+  return `#/${rewritten.join("/")}`;
+}
+
+function stableSchemaJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableSchemaJson).join(",")}]`;
+  if (isObject(value)) {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableSchemaJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function normalizeSchemaNode(value: unknown, root: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => normalizeSchemaNode(item, root));
   if (!isObject(value)) return value;
   const result: Record<string, unknown> = {};
   let dependentRequired: Record<string, unknown> | undefined;
@@ -251,7 +324,7 @@ function normalizeSchemaNode(value: unknown): unknown {
     }
     if (key === "$schema") continue;
     if (key === "$ref" && typeof child === "string") {
-      result[key] = rewriteDefinitionsRef(child);
+      result[key] = rewriteDefinitionsRef(child, root);
       continue;
     }
     if (SCHEMA_MAP_KEYWORDS.has(key) && isObject(child)) {
@@ -259,10 +332,11 @@ function normalizeSchemaNode(value: unknown): unknown {
       const existing = result[normalizedKey];
       const normalized: Record<string, unknown> = isObject(existing) ? { ...existing } : {};
       for (const [fieldName, fieldSchema] of Object.entries(child)) {
-        if (Object.hasOwn(normalized, fieldName) && JSON.stringify(normalized[fieldName]) !== JSON.stringify(fieldSchema)) {
+        const normalizedFieldSchema = normalizeSchemaNode(fieldSchema, root);
+        if (Object.hasOwn(normalized, fieldName) && stableSchemaJson(normalized[fieldName]) !== stableSchemaJson(normalizedFieldSchema)) {
           throw new ClaudeCodeError("invalid_request", "The supplied JSON Schema has conflicting $defs and definitions entries.");
         }
-        normalized[fieldName] = normalizeSchemaNode(fieldSchema);
+        normalized[fieldName] = normalizedFieldSchema;
       }
       result[normalizedKey] = normalized;
       continue;
@@ -270,7 +344,7 @@ function normalizeSchemaNode(value: unknown): unknown {
     if (key === "dependencies" && isObject(child)) {
       const normalized: Record<string, unknown> = {};
       for (const [fieldName, dependency] of Object.entries(child)) {
-        normalized[fieldName] = isObject(dependency) ? normalizeSchemaNode(dependency) : dependency;
+        normalized[fieldName] = isObject(dependency) ? normalizeSchemaNode(dependency, root) : dependency;
       }
       result.dependencies = normalized;
       continue;
@@ -280,11 +354,11 @@ function normalizeSchemaNode(value: unknown): unknown {
       continue;
     }
     if (SCHEMA_SINGLE_KEYWORDS.has(key)) {
-      result[key] = normalizeSchemaNode(child);
+      result[key] = normalizeSchemaNode(child, root);
       continue;
     }
     if (SCHEMA_ARRAY_KEYWORDS.has(key) && Array.isArray(child)) {
-      result[key] = child.map(normalizeSchemaNode);
+      result[key] = child.map((item) => normalizeSchemaNode(item, root));
       continue;
     }
     result[key] = child;
@@ -304,5 +378,5 @@ function normalizeSchemaNode(value: unknown): unknown {
 }
 
 export function normalizeOutputSchema(schema: Record<string, unknown>): Record<string, unknown> {
-  return normalizeSchemaNode(schema) as Record<string, unknown>;
+  return normalizeSchemaNode(schema, schema) as Record<string, unknown>;
 }

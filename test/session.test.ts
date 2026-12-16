@@ -124,6 +124,8 @@ describe("Claude session cache", () => {
   test("rejects invalid records and TTL settings", async () => {
     const cache = new SessionCache(await makeRoot());
     await expect(cache.set("bad", { ...baseRecord(), nativeSessionId: "" })).rejects.toThrow("Invalid session cache record");
+    await expect(cache.set("bad-window", { ...baseRecord(), contextWindow: 0 })).rejects.toThrow("Invalid session cache record");
+    await expect(cache.set("fractional-window", { ...baseRecord(), contextWindow: 128_000.5 })).rejects.toThrow("Invalid session cache record");
     expect(() => new SessionCache("/tmp/session-cache", 0)).toThrow("ttlDays");
     expect(() => new SessionCache("/tmp/session-cache", 366)).toThrow("ttlDays");
   });

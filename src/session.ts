@@ -32,7 +32,7 @@ export type PreparedTurn = {
   resume?: string;
   sessionId?: string;
   fallback(): Promise<PreparedFallback>;
-  commit(nativeId: string, contextTokens?: number): Promise<void>;
+  commit(nativeId: string, contextTokens?: number, contextWindow?: number): Promise<void>;
   close(): Promise<void>;
 };
 
@@ -100,6 +100,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       : false;
     const canUseCached = Boolean(baseRecord && nativeTranscriptExists && canResume(baseRecord, handoff, compatibility));
     const resumedRecord = canUseCached ? baseRecord : undefined;
+    const contextWindow = isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow : args.contextWindow;
     if (baseRecord && !nativeTranscriptExists) await cache.delete(handoff.sessionId).catch(() => undefined);
     const historyToSend = resumedRecord
       ? missedHistory(resumedRecord, handoff, compatibility)
@@ -107,7 +108,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
     const tokenCap = args.config?.handoffTokenCap;
     const historyOptions = {
       tokenCap,
-      contextWindow: args.contextWindow,
+      contextWindow,
       systemPrompt: req.systemPrompt,
       toolSpecs,
       ...(resumedRecord?.contextTokens === undefined ? {} : { contextTokens: resumedRecord.contextTokens }),
@@ -135,7 +136,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
         activeContent = content;
       } catch {
         activeRecord = undefined;
-        const fresh = await makeFallbackPlan({ args, cache, content, cwd, tokenCap, toolSpecs, removeNativeId: undefined });
+        const fresh = await makeFallbackPlan({ args, cache, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId: undefined });
         activeNativeId = fresh.sessionId;
         activeSessionId = fresh.sessionId;
         activeContent = fresh.content;
@@ -155,7 +156,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
         activeRecord = undefined;
         activeResume = undefined;
         await cache.delete(handoff.sessionId).catch(() => undefined);
-        const fresh = await makeFallbackPlan({ args, cache, content, cwd, tokenCap, toolSpecs, removeNativeId });
+        const fresh = await makeFallbackPlan({ args, cache, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId });
         activeNativeId = fresh.sessionId;
         activeSelected = fresh.selected;
         return { content: fresh.content, sessionId: fresh.sessionId };
@@ -163,7 +164,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       return fallbackPromise;
     };
 
-    const commit = async (nativeId: string, contextTokens?: number): Promise<void> => {
+    const commit = async (nativeId: string, contextTokens?: number, reportedContextWindow?: number): Promise<void> => {
       if (committed || closed) return;
       if (typeof nativeId !== "string" || !nativeId || nativeId !== activeNativeId) {
         await cache.delete(handoff.sessionId).catch(() => undefined);
@@ -182,6 +183,10 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       const runId = req.runId ?? handoff.runId;
       const served = [...(activeRecord?.served ?? [])];
       if (runId && !served.includes(runId)) served.push(runId);
+      const storedContextWindow = isContextWindow(reportedContextWindow) ? reportedContextWindow
+        : isContextWindow(activeRecord?.contextWindow) ? activeRecord.contextWindow
+          : isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow
+            : undefined;
       const record: SessionRecord = {
         nativeSessionId: nativeId,
         compatibility,
@@ -193,6 +198,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
         ...(isContextTokenCount(contextTokens)
           ? { contextTokens }
           : activeRecord?.contextTokens === undefined ? {} : { contextTokens: activeRecord.contextTokens }),
+        ...(storedContextWindow === undefined ? {} : { contextWindow: storedContextWindow }),
       };
 
       try {
@@ -238,6 +244,7 @@ async function makeFallbackPlan(args: {
   content: ClaudeContent;
   cwd: string;
   tokenCap: number | undefined;
+  contextWindow: number | undefined;
   toolSpecs: unknown;
   removeNativeId: string | undefined;
 }): Promise<{ content: ClaudeContent; sessionId: string; selected: SelectedHistory }> {
@@ -249,7 +256,7 @@ async function makeFallbackPlan(args: {
   const allPrior = entriesBeforeInput(handoff);
   const selected = selectHistory(handoff, allPrior, {
     tokenCap: args.tokenCap,
-    contextWindow: args.args.contextWindow,
+    contextWindow: args.contextWindow,
     systemPrompt: args.args.req.systemPrompt,
     toolSpecs: args.toolSpecs,
   });
@@ -370,4 +377,8 @@ function hash(value: string): string {
 
 function isContextTokenCount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isContextWindow(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
 }

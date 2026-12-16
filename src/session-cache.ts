@@ -45,6 +45,8 @@ export type SessionRecord = {
   served: string[];
   compactions: CompactionReport[];
   contextTokens?: number;
+  /** SDK-reported active model window, retained only when known. */
+  contextWindow?: number;
 };
 
 /**
@@ -315,6 +317,7 @@ function isRecordShape(value: unknown): value is SessionRecord {
       !Array.isArray(value.served) || value.served.length > MAX_LIST_ITEMS || !value.served.every((item) => typeof item === "string") ||
       !Array.isArray(value.compactions) || value.compactions.length > MAX_LIST_ITEMS || !value.compactions.every(isOwnCompaction)) return false;
   if (value.contextTokens !== undefined && (typeof value.contextTokens !== "number" || !Number.isFinite(value.contextTokens) || value.contextTokens < 0)) return false;
+  if (value.contextWindow !== undefined && (!Number.isSafeInteger(value.contextWindow) || (value.contextWindow as number) < 1)) return false;
   if (!isUuid(value.nativeSessionId)) return false;
   return true;
 }
@@ -346,6 +349,7 @@ function parseRecord(value: unknown): SessionRecord | undefined {
       coversThroughMessageId: item.coversThroughMessageId,
     })),
     ...(value.contextTokens === undefined ? {} : { contextTokens: value.contextTokens }),
+    ...(value.contextWindow === undefined ? {} : { contextWindow: value.contextWindow }),
   };
 }
 

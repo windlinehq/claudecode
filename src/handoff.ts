@@ -184,17 +184,19 @@ export function inferenceError(
 
 function historyBudget(handoff: ContextHandoff, entries: HandoffEntry[], options: HistoryOptions): number {
   const window = validPositive(options.contextWindow) ? Math.floor(options.contextWindow) : DEFAULT_CONTEXT_WINDOW;
-  const systemTokens = validNonNegative(handoff.estimates?.systemPromptTokens)
+  // SDK context usage already includes the prompt and tool definitions on a warm session.
+  const resumedContext = validNonNegative(options.contextTokens) && options.contextTokens > 0;
+  const systemTokens = resumedContext ? 0 : validNonNegative(handoff.estimates?.systemPromptTokens)
     ? handoff.estimates!.systemPromptTokens!
     : estimateTokens(options.systemPrompt ?? "");
   const tools = options.toolSpecs ?? handoff.tools ?? [];
-  const toolTokens = validNonNegative(handoff.estimates?.toolSchemaTokens)
+  const toolTokens = resumedContext ? 0 : validNonNegative(handoff.estimates?.toolSchemaTokens)
     ? handoff.estimates!.toolSchemaTokens!
     : estimateTokens(safeJson(tools));
   const inputTokens = validNonNegative(handoff.estimates?.inputTokens)
     ? handoff.estimates!.inputTokens!
     : estimateNewInput(handoff);
-  const contextTokens = validNonNegative(options.contextTokens) ? options.contextTokens : 0;
+  const contextTokens = resumedContext ? options.contextTokens! : 0;
   const reserve = Math.min(window / 2, Math.max(MIN_WORK_RESERVE, window * 0.25));
   const room = window - systemTokens - toolTokens - inputTokens - contextTokens - reserve;
   if (room <= 0) {

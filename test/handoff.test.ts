@@ -131,6 +131,10 @@ describe("selectHistory", () => {
       contextTokens: 100_000,
     });
     expect(selected.included.map((item) => item.id)).toEqual([earlier.id]);
+    expect(() => selectHistory(value, [earlier], {
+      contextWindow: 200_000,
+      contextTokens: 100_000,
+    })).toThrow(expect.objectContaining({ code: "context_overflow" }));
   });
 });
 
