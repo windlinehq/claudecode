@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { CompactionReport, ContextHandoff, HandoffEntry } from "@windline/sdk";
 
 export const CLAUDE_PROVIDER = "windline-claudecode";
@@ -10,6 +10,29 @@ const MAX_TTL_DAYS = 365;
 const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 const MAX_LIST_ITEMS = 100_000;
 const MAX_STRING_LENGTH = 16_384;
+
+/** Resolve trusted ancestors before enforcing no-symlink traversal below dataDir. */
+export function canonicalDataDir(dataDir: string): string {
+  if (typeof dataDir !== "string" || dataDir.length === 0) {
+    throw new TypeError("Session cache dataDir must be a non-empty path.");
+  }
+  const absolute = resolve(dataDir);
+  let current = absolute;
+  const missing: string[] = [];
+  while (true) {
+    try {
+      const canonicalAncestor = realpathSync(current);
+      return resolve(canonicalAncestor, ...missing);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+      const parent = dirname(current);
+      if (parent === current) throw error;
+      missing.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
 
 export type CoveredEntry = { id: string; hash: string; imported: boolean };
 
@@ -41,7 +64,7 @@ export class SessionCache {
     if (!Number.isFinite(ttlDays) || ttlDays < 1 || ttlDays > MAX_TTL_DAYS) {
       throw new RangeError(`Session cache ttlDays must be between 1 and ${MAX_TTL_DAYS}.`);
     }
-    this.directory = resolve(dataDir, "sessions");
+    this.directory = join(canonicalDataDir(dataDir), "sessions");
     this.nativeProjectDirectory = join(this.directory, "claude-home", "projects", "windline");
     this.ttlMs = ttlDays * 24 * 60 * 60 * 1000;
   }

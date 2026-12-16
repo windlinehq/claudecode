@@ -160,7 +160,7 @@ describe("session compatibility checks", () => {
       model: "claude-haiku-5-5",
       cwd,
       authKey: "non-secret-fingerprint",
-      systemPromptHash: createHash("sha256").update("\u0000").digest("hex"),
+      systemPromptHash: createHash("sha256").update("custom\u0000\u0000").digest("hex"),
       tools: [],
       allowNativeTools: false,
     });
@@ -253,6 +253,7 @@ describe("prepareTurn", () => {
     expect(toolUse.message.content[0].name).toBe("mcp__windline__lookup");
     expect(toolResult.message.content[0].tool_use_id).toBe(toolUse.message.content[0].id);
     expect(toolResult.sourceToolAssistantUUID).toBe(toolUse.uuid);
+    expect(rows.indexOf(toolResult)).toBe(rows.indexOf(toolUse) + 1);
     expect(toolUse.message.id).toMatch(/^msg_/);
 
     await prepared.commit(prepared.resume!);
@@ -297,6 +298,186 @@ describe("prepareTurn", () => {
     await fresh.close();
   });
 
+  test("renders unsafe tool pairs as labeled history instead of orphaning JSONL blocks", async () => {
+    const cases = [
+      {
+        label: "untrusted",
+        entries: (current: HandoffEntry[]) => [
+          entry("unsafe-untrusted-call", "assistant", "", {
+            seq: 1,
+            untrusted: true,
+            parts: [{ type: "tool_call", callId: "untrusted-call", name: "lookup", input: {} }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          entry("unsafe-untrusted-result", "tool", "", {
+            seq: 2,
+            untrusted: true,
+            parts: [{ type: "tool_result", callId: "untrusted-call", name: "lookup", content: [{ type: "text", text: "result" }] }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          ...current,
+        ],
+      },
+      {
+        label: "nonadjacent",
+        entries: (current: HandoffEntry[]) => [
+          entry("unsafe-distant-call", "assistant", "", {
+            seq: 1,
+            parts: [{ type: "tool_call", callId: "distant-call", name: "lookup", input: {} }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          entry("unsafe-distant-middle", "user", "intervening message", { seq: 2 }),
+          entry("unsafe-distant-result", "tool", "", {
+            seq: 3,
+            parts: [{ type: "tool_result", callId: "distant-call", name: "lookup", content: [{ type: "text", text: "result" }] }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          ...current,
+        ],
+      },
+      {
+        label: "duplicate ID",
+        entries: (current: HandoffEntry[]) => [
+          entry("unsafe-duplicate-call-1", "assistant", "", {
+            seq: 1,
+            parts: [{ type: "tool_call", callId: "duplicate-call", name: "lookup", input: {} }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          entry("unsafe-duplicate-call-2", "assistant", "", {
+            seq: 2,
+            parts: [{ type: "tool_call", callId: "duplicate-call", name: "lookup", input: {} }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          entry("unsafe-duplicate-result", "tool", "", {
+            seq: 3,
+            parts: [{ type: "tool_result", callId: "duplicate-call", name: "lookup", content: [{ type: "text", text: "result" }] }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          ...current,
+        ],
+      },
+      {
+        label: "invalid tool name",
+        entries: (current: HandoffEntry[]) => [
+          entry("unsafe-invalid-call", "assistant", "", {
+            seq: 1,
+            parts: [{ type: "tool_call", callId: "invalid-call", name: "lookup/unsafe", input: {} }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          entry("unsafe-invalid-result", "tool", "", {
+            seq: 2,
+            parts: [{ type: "tool_result", callId: "invalid-call", name: "lookup/unsafe", content: [{ type: "text", text: "result" }] }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          ...current,
+        ],
+      },
+      {
+        label: "oversized arguments",
+        entries: (current: HandoffEntry[]) => [
+          entry("unsafe-large-call", "assistant", "", {
+            seq: 1,
+            parts: [{ type: "tool_call", callId: "large-call", name: "lookup", input: { value: "x".repeat(2_000) } }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          entry("unsafe-large-result", "tool", "", {
+            seq: 2,
+            parts: [{ type: "tool_result", callId: "large-call", name: "lookup", content: [{ type: "text", text: "result" }] }],
+            origin: { provider, model: "claude-haiku-5-5" },
+          }),
+          ...current,
+        ],
+      },
+    ];
+
+    for (const [index, testCase] of cases.entries()) {
+      const root = await makeRoot();
+      const current = entry(`unsafe-current-${index}`, "user", "new prompt", {
+        seq: testCase.label === "nonadjacent" || testCase.label === "duplicate ID" ? 4 : 3,
+      });
+      const entries = testCase.entries([current]);
+      const prepared = await prepareTurn({
+        dataDir: root,
+        cwd,
+        authKey: "auth",
+        req: request(handoff(entries, current.id)),
+        opts: {},
+      });
+      const rows = (await readFile(nativeSessionPath(root, prepared.resume!), "utf8"))
+        .trim().split("\n").map((line) => JSON.parse(line));
+      const blocks = rows.flatMap((row) => Array.isArray(row.message?.content) ? row.message.content : []);
+      expect(blocks.some((block) => block.type === "tool_use")).toBe(false);
+      expect(blocks.some((block) => block.type === "tool_result")).toBe(false);
+      expect(rows.map((row) => JSON.stringify(row)).join("\n")).toContain("[History;");
+      if (testCase.label === "oversized arguments") {
+        const transcript = rows.map((row) => JSON.stringify(row)).join("\n");
+        expect(transcript).toContain("[arguments shortened]");
+        expect(transcript).not.toContain("x".repeat(1_500));
+      }
+      await prepared.close();
+    }
+  });
+
+  test("bounds structured tool results and keeps native tool names unprefixed", async () => {
+    const root = await makeRoot();
+    const call = entry("bounded-native-call", "assistant", "", {
+      seq: 1,
+      parts: [{ type: "tool_call", callId: "bounded-native", name: "Bash", mediation: "native", input: { command: "pwd" } }],
+      origin: { provider, model: "claude-haiku-5-5" },
+    });
+    const result = entry("bounded-native-result", "tool", "", {
+      seq: 2,
+      parts: [{ type: "tool_result", callId: "bounded-native", name: "Bash", isError: true, content: [{ type: "text", text: "output".repeat(1_000) }] }],
+      origin: { provider, model: "claude-haiku-5-5" },
+    });
+    const current = entry("bounded-native-current", "user", "continue", { seq: 3 });
+    const prepared = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      req: request(handoff([call, result, current], current.id)),
+      opts: {},
+    });
+    const rows = (await readFile(nativeSessionPath(root, prepared.resume!), "utf8"))
+      .trim().split("\n").map((line) => JSON.parse(line));
+    const blocks = rows.flatMap((row) => Array.isArray(row.message?.content) ? row.message.content : []);
+    const use = blocks.find((block) => block.type === "tool_use");
+    const toolResult = blocks.find((block) => block.type === "tool_result");
+    expect(use.name).toBe("Bash");
+    expect(JSON.stringify(use.input).length).toBeLessThanOrEqual(1_000);
+    expect(toolResult.content).toContain("[earlier output shortened]");
+    expect(toolResult.content.length).toBeLessThanOrEqual(2_100);
+    expect(toolResult.is_error).toBe(true);
+    await prepared.close();
+  });
+
+  test("writes a compaction boundary and summary before the handoff header", async () => {
+    const root = await makeRoot();
+    const compact = entry("compact-summary", "assistant", "", {
+      kind: "compaction",
+      parts: [{ type: "compaction", owner: "plugin", summary: "summary text", coversThroughMessageId: "old" }],
+    });
+    const tail = entry("compact-tail", "user", "tail text", { seq: 2 });
+    const current = entry("compact-current", "user", "new prompt", { seq: 3 });
+    const prepared = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      req: request(handoff([compact, tail, current], current.id)),
+      opts: {},
+    });
+    const rows = (await readFile(nativeSessionPath(root, prepared.resume!), "utf8"))
+      .trim().split("\n").map((line) => JSON.parse(line));
+    const boundaryIndex = rows.findIndex((row) => row.type === "system" && row.subtype === "compact_boundary");
+    const summaryIndex = rows.findIndex((row) => row.isCompactSummary === true);
+    const headerIndex = rows.findIndex((row) => row.message?.content?.includes?.("Context handoff."));
+    expect(boundaryIndex).toBeGreaterThanOrEqual(0);
+    expect(summaryIndex).toBe(boundaryIndex + 1);
+    expect(headerIndex).toBe(summaryIndex + 1);
+    expect(rows[headerIndex]!.parentUuid).toBe(rows[summaryIndex]!.uuid);
+    await prepared.close();
+  });
+
   test("covers every user entry sent from the input boundary and persists reported context tokens", async () => {
     const root = await makeRoot();
     const old = entry("coverage-old", "user", "older context");
@@ -330,6 +511,96 @@ describe("prepareTurn", () => {
     expect(recordAfterResume?.coverage.map(({ id }) => id)).toContain(queued.id);
   });
 
+  test("uses a 1M context window for resumed history after more than 96K tokens were used", async () => {
+    const root = await makeRoot();
+    const first = entry("million-window-first", "user", "first prompt");
+    const initial = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      contextWindow: 1_000_000,
+      req: request(handoff([first], first.id, "million-window-run-1")),
+      opts: {},
+    });
+    await mkdir(new SessionCache(root).nativeProjectDirectory, { recursive: true });
+    await writeFile(nativeSessionPath(root, initial.sessionId!), "{}\n");
+    await initial.commit(initial.sessionId!, 100_000);
+    await initial.close();
+
+    const foreign = entry("million-window-foreign", "assistant", "foreign history", {
+      seq: 2,
+      origin: { provider: "windline-codex", model: "gpt-test" },
+    });
+    const current = entry("million-window-current", "user", "continue", { seq: 3 });
+    const nextHandoff = handoff([first, foreign, current], current.id, "million-window-run-2");
+    nextHandoff.estimates = { inputTokens: 100_000 };
+    const resumed = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      contextWindow: 1_000_000,
+      req: request(nextHandoff),
+      opts: {},
+    });
+
+    expect(resumed.resume).toBe(initial.sessionId);
+    expect(textContent(resumed.content)).toContain("foreign history");
+    const fallback = await resumed.fallback();
+    expect(textContent(fallback.content)).toContain("foreign history");
+    await resumed.close();
+  });
+
+  test("defaults prompt mode to custom and prevents cache reuse across prompt modes", async () => {
+    const root = await makeRoot();
+    const old = entry("prompt-mode-old", "user", "old context");
+    const first = entry("prompt-mode-first", "user", "first prompt", { seq: 2 });
+    const initial = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      req: request(handoff([old, first], first.id, "prompt-mode-run-1")),
+      opts: {},
+    });
+    await initial.commit(initial.resume!);
+    await initial.close();
+
+    const answer = entry("prompt-mode-answer", "assistant", "first answer", {
+      seq: 3,
+      origin: { provider, model: "claude-haiku-5-5", runId: "prompt-mode-run-1" },
+    });
+    const second = entry("prompt-mode-second", "user", "second prompt", { seq: 4 });
+    const secondHandoff = handoff([old, first, answer, second], second.id, "prompt-mode-run-2");
+    const custom = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      systemPromptMode: "custom",
+      req: request(secondHandoff),
+      opts: {},
+    });
+    expect(custom.resume).toBe(initial.resume);
+    await custom.commit(custom.resume!);
+    await custom.close();
+
+    const nextAnswer = entry("prompt-mode-answer-2", "assistant", "second answer", {
+      seq: 5,
+      origin: { provider, model: "claude-haiku-5-5", runId: "prompt-mode-run-2" },
+    });
+    const third = entry("prompt-mode-third", "user", "third prompt", { seq: 6 });
+    const thirdHandoff = handoff([old, first, answer, second, nextAnswer, third], third.id, "prompt-mode-run-3");
+    const claudeCode = await prepareTurn({
+      dataDir: root,
+      cwd,
+      authKey: "auth",
+      systemPromptMode: "claude_code",
+      req: request(thirdHandoff),
+      opts: {},
+    });
+    expect(claudeCode.resume).toBeDefined();
+    expect(claudeCode.resume).not.toBe(initial.resume);
+    await claudeCode.close();
+  });
+
   test("seeds a fresh session when cached metadata points to a missing native transcript", async () => {
     const root = await makeRoot();
     const old = entry("missing-file-old", "user", "older context");
@@ -341,10 +612,10 @@ describe("prepareTurn", () => {
     await unlink(nativeSessionPath(root, initial.resume!));
 
     const answer = entry("missing-file-answer", "assistant", "previous answer", {
-      seq: 2,
+      seq: 3,
       origin: { provider, model: "claude-haiku-5-5", runId: "missing-file-run-1" },
     });
-    const next = entry("missing-file-next", "user", "second prompt", { seq: 3 });
+    const next = entry("missing-file-next", "user", "second prompt", { seq: 4 });
     const nextHandoff = handoff([old, first, answer, next], next.id, "missing-file-run-2");
     const prepared = await prepareTurn({ dataDir: root, cwd, authKey: "auth", req: request(nextHandoff), opts: {} });
 
@@ -441,6 +712,28 @@ describe("prepareTurn", () => {
     expect(prepared.sessionId).toBeDefined();
     expect(textContent(prepared.content)).toContain("history in canonical handoff");
     expect(textContent(prepared.content)).toContain("new prompt");
+    await prepared.close();
+  });
+
+  test("allows symlinked ancestors of dataDir after canonicalizing the trusted root", async () => {
+    const actualParent = await makeRoot();
+    const aliasParent = await makeRoot();
+    const aliasedAncestor = join(aliasParent, "linked-data-root");
+    await symlink(actualParent, aliasedAncestor, "dir");
+    const dataDir = join(aliasedAncestor, "plugin-data");
+    const old = entry("symlink-ancestor-old", "user", "history under a trusted alias");
+    const current = entry("symlink-ancestor-current", "user", "new prompt", { seq: 2 });
+    const prepared = await prepareTurn({
+      dataDir,
+      cwd,
+      authKey: "auth",
+      req: request(handoff([old, current], current.id)),
+      opts: {},
+    });
+
+    expect(prepared.resume).toBeDefined();
+    const transcript = await readFile(nativeSessionPath(dataDir, prepared.resume!), "utf8");
+    expect(transcript).toContain("history under a trusted alias");
     await prepared.close();
   });
 });

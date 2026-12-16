@@ -39,6 +39,8 @@ export type PreparedTurn = {
 export type PrepareTurnArgs = {
   dataDir: string;
   cwd: string;
+  contextWindow?: number;
+  systemPromptMode?: "custom" | "claude_code";
   /** Non-secret fingerprint of the selected auth mode/account/backend. */
   authKey: string;
   req: InferenceRunRequest;
@@ -78,6 +80,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
     await cache.prune().catch(() => undefined);
 
     const systemPromptHash = hash([
+      args.systemPromptMode ?? "custom",
       handoff.systemPromptHash ?? "",
       req.systemPrompt ?? "",
     ].join("\u0000"));
@@ -104,6 +107,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
     const tokenCap = args.config?.handoffTokenCap;
     const historyOptions = {
       tokenCap,
+      contextWindow: args.contextWindow,
       systemPrompt: req.systemPrompt,
       toolSpecs,
       ...(resumedRecord?.contextTokens === undefined ? {} : { contextTokens: resumedRecord.contextTokens }),
@@ -245,6 +249,7 @@ async function makeFallbackPlan(args: {
   const allPrior = entriesBeforeInput(handoff);
   const selected = selectHistory(handoff, allPrior, {
     tokenCap: args.tokenCap,
+    contextWindow: args.args.contextWindow,
     systemPrompt: args.args.req.systemPrompt,
     toolSpecs: args.toolSpecs,
   });

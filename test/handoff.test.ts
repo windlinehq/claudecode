@@ -116,6 +116,22 @@ describe("selectHistory", () => {
 
     expect(() => selectHistory(value, [opaque])).toThrow(expect.objectContaining({ code: "context_overflow" }));
   });
+
+  test("uses the supplied model window when resumed context and new input exceed 96K", () => {
+    const earlier = entry("large-window-history", "assistant", "x".repeat(20_000));
+    const input = entry("large-window-input", "user", "continue", { seq: 2 });
+    const value = handoff([earlier, input], input.id);
+    value.estimates = { inputTokens: 100_000 };
+
+    expect(() => selectHistory(value, [earlier], { tokenCap: 64_000, contextTokens: 100_000 }))
+      .toThrow(expect.objectContaining({ code: "context_overflow" }));
+    const selected = selectHistory(value, [earlier], {
+      tokenCap: 64_000,
+      contextWindow: 1_000_000,
+      contextTokens: 100_000,
+    });
+    expect(selected.included.map((item) => item.id)).toEqual([earlier.id]);
+  });
 });
 
 describe("turnContent", () => {
@@ -188,7 +204,7 @@ describe("turnContent", () => {
     }, {});
     expect(contentText(content)).toContain("[One-shot message; role=assistant]");
     expect(contentText(content)).toContain("prior answer");
-    expect(contentText(content)).toContain("follow up");
+    expect(contentText(content)).toContain("prior answer\n\n[One-shot message; role=user]\nfollow up");
   });
 
   test("frames current input marked untrusted as quoted content", async () => {

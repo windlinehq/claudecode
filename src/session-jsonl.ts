@@ -4,10 +4,12 @@ import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ContextHandoff, HandoffEntry, HandoffEntryPart, ToolResultPart } from "@windline/sdk";
 import { renderHistoryEntry, type SelectedHistory } from "./handoff.js";
-import { CLAUDE_PROVIDER } from "./session-cache.js";
+import { canonicalDataDir, CLAUDE_PROVIDER } from "./session-cache.js";
 
 export const CLAUDE_CODE_PROJECT_DIR_NAME = "windline";
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+const MAX_TOOL_ARGUMENT_CHARS = 1_000;
+const MAX_TOOL_RESULT_CHARS = 2_000;
 
 type JsonTextBlock = { type: "text"; text: string };
 type JsonToolUseBlock = { type: "tool_use"; id: string; name: string; input: unknown };
@@ -23,7 +25,7 @@ type TranscriptEntry = Record<string, unknown>;
 export type WrittenSession = { nativeSessionId: string; path: string };
 
 export function claudeConfigDir(dataDir: string): string {
-  return resolve(dataDir, "sessions", "claude-home");
+  return join(canonicalDataDir(dataDir), "sessions", "claude-home");
 }
 
 export function claudeProjectDirName(): string {
@@ -113,7 +115,7 @@ function buildTranscript(
   cwd: string,
 ): TranscriptEntry[] {
   const result: TranscriptEntry[] = [];
-  const toolCalls = pairedToolCalls(selected.included);
+  const toolCalls = pairedToolCalls(handoff.entries, selected.included);
   const generatedIds = new Map<string, string>();
   const callAssistantEntries = new Map<string, string>();
   let parentUuid: string | null = null;
@@ -137,14 +139,8 @@ function buildTranscript(
     return uuid;
   };
 
-  if (selected.header) {
-    const transcriptHeader = selected.header.replace(
-      "Earlier attachments, images, reasoning, and tool state are not included.",
-      "Earlier attachment bytes and reasoning are not included. Historical tool calls are context and are not re-executed.",
-    );
-    append("user", { message: { role: "user", content: transcriptHeader } });
-  }
-
+  // A compact boundary resets the native transcript's active chain. Seed the
+  // summary first so the handoff header and selected tail remain after it.
   for (const entry of selected.included) {
     const compaction = entry.parts.find((part) => part.type === "compaction");
     if (compaction?.type === "compaction") {
@@ -178,6 +174,18 @@ function buildTranscript(
       });
       continue;
     }
+  }
+
+  if (selected.header) {
+    const transcriptHeader = selected.header.replace(
+      "Earlier attachments, images, reasoning, and tool state are not included.",
+      "Earlier attachment bytes and reasoning are not included. Historical tool calls are context and are not re-executed.",
+    );
+    append("user", { message: { role: "user", content: transcriptHeader } });
+  }
+
+  for (const entry of selected.included) {
+    if (entry.parts.some((part) => part.type === "compaction")) continue;
 
     const ownProvider = entry.origin?.provider === CLAUDE_PROVIDER;
     if (entry.untrusted || entry.role === "system") {
@@ -194,15 +202,13 @@ function buildTranscript(
         append("assistant", { message: assistantMessage(handoff, entry, [{ type: "text", text: renderHistoryEntry(entry) }], "end_turn", messageId) });
         continue;
       }
-      for (let index = 0; index < blocks.length; index += 1) {
-        const block = blocks[index]!;
-        const uuid = append("assistant", {
-          message: assistantMessage(handoff, entry, [block], stopReason, messageId),
-        });
-        if (block.type === "tool_use") {
-          const sourceCallId = findSourceCallId(entry, block, generatedIds);
-          if (sourceCallId) callAssistantEntries.set(sourceCallId, uuid);
-        }
+      const uuid = append("assistant", {
+        message: assistantMessage(handoff, entry, blocks, stopReason, messageId),
+      });
+      for (const block of blocks) {
+        if (block.type !== "tool_use") continue;
+        const sourceCallId = findSourceCallId(entry, block, generatedIds);
+        if (sourceCallId) callAssistantEntries.set(sourceCallId, uuid);
       }
       continue;
     }
@@ -212,12 +218,11 @@ function buildTranscript(
       if (!blocks.length) {
         append("user", { message: { role: "user", content: renderHistoryEntry(entry) } });
       } else {
-        for (const item of blocks) {
-          append("user", {
-            ...(item.sourceToolAssistantUUID ? { sourceToolAssistantUUID: item.sourceToolAssistantUUID } : {}),
-            message: { role: "user", content: [item.block] },
-          });
-        }
+        const sourceIds = new Set(blocks.flatMap((item) => item.sourceToolAssistantUUID ? [item.sourceToolAssistantUUID] : []));
+        append("user", {
+          ...(sourceIds.size === 1 ? { sourceToolAssistantUUID: [...sourceIds][0] } : {}),
+          message: { role: "user", content: blocks.map((item) => item.block) },
+        });
       }
     }
   }
@@ -234,19 +239,20 @@ function assistantBlocks(
   const blocks: JsonBlock[] = [];
   for (const part of entry.parts) {
     if (part.type === "text") blocks.push({ type: "text", text: part.text });
+    else if (part.type === "tool_result") blocks.push({ type: "text", text: renderLabeledPart(entry, part) });
     else if (part.type === "tool_call" && pairedCalls.has(part.callId)) {
-      const name = nativeToolName(part.name);
+      const name = part.mediation === "native" ? part.name : nativeToolName(part.name);
       const input = jsonSafe(part.input);
       if (isValidNativeToolName(name) && isObject(input)) {
         const id = syntheticToolId(part.callId, generatedIds);
         blocks.push({ type: "tool_use", id, name, input });
       } else {
-        blocks.push({ type: "text", text: renderPart(part) });
+        blocks.push({ type: "text", text: renderLabeledPart(entry, part) });
       }
     } else if (part.type === "reasoning") {
       // Reasoning is never written to synthesized transcripts.
     } else if (part.type === "tool_call") {
-      blocks.push({ type: "text", text: renderPart(part) });
+      blocks.push({ type: "text", text: renderLabeledPart(entry, part) });
     }
   }
   if (!blocks.length) blocks.push({ type: "text", text: renderHistoryEntry(entry) });
@@ -273,17 +279,17 @@ function userBlocks(
             type: "tool_result",
             tool_use_id: callId,
             content: toolResultText(part.content),
-            ...(part.isError || part.cancelled ? { is_error: true } : {}),
+            ...(part.isError || part.cancelled || entry.status !== "completed" ? { is_error: true } : {}),
           },
           sourceToolAssistantUUID: assistantUuid,
         });
       } else {
-        blocks.push({ block: { type: "text", text: renderPart(part) } });
+        blocks.push({ block: { type: "text", text: renderLabeledPart(entry, part) } });
       }
     } else if (part.type === "tool_call") {
-      blocks.push({ block: { type: "text", text: renderPart(part) } });
+      blocks.push({ block: { type: "text", text: renderLabeledPart(entry, part) } });
     } else if (part.type === "tool_result") {
-      blocks.push({ block: { type: "text", text: renderPart(part) } });
+      blocks.push({ block: { type: "text", text: renderLabeledPart(entry, part) } });
     } else if (part.type === "attachment_ref") {
       blocks.push({ block: { type: "text", text: `[Attachment ${part.name ?? "unnamed attachment"}; ${part.mimeType}; ${part.sizeBytes} bytes]` } });
     } else if (part.type === "compaction" && typeof part.summary === "string") {
@@ -316,16 +322,50 @@ function assistantMessage(
   };
 }
 
-function pairedToolCalls(entries: HandoffEntry[]): Set<string> {
-  const calls = new Set<string>();
-  const results = new Set<string>();
-  for (const entry of entries) {
+function pairedToolCalls(allEntries: HandoffEntry[], selectedEntries: HandoffEntry[]): Set<string> {
+  type CallOccurrence = { entry: HandoffEntry; index: number; part: Extract<HandoffEntryPart, { type: "tool_call" }> };
+  type ResultOccurrence = { entry: HandoffEntry; index: number; part: Extract<HandoffEntryPart, { type: "tool_result" }> };
+  const calls = new Map<string, CallOccurrence[]>();
+  const results = new Map<string, ResultOccurrence[]>();
+  const selected = new Set(selectedEntries.map((entry) => entry.id));
+  for (let index = 0; index < allEntries.length; index += 1) {
+    const entry = allEntries[index]!;
+    if (entry.origin?.provider !== CLAUDE_PROVIDER) continue;
     for (const part of entry.parts) {
-      if (part.type === "tool_call" && entry.origin?.provider === CLAUDE_PROVIDER) calls.add(part.callId);
-      else if (part.type === "tool_result" && entry.origin?.provider === CLAUDE_PROVIDER) results.add(part.callId);
+      if (part.type === "tool_call" && typeof part.callId === "string" && part.callId) {
+        const occurrences = calls.get(part.callId) ?? [];
+        occurrences.push({ entry, index, part });
+        calls.set(part.callId, occurrences);
+      } else if (part.type === "tool_result" && typeof part.callId === "string" && part.callId) {
+        const occurrences = results.get(part.callId) ?? [];
+        occurrences.push({ entry, index, part });
+        results.set(part.callId, occurrences);
+      }
     }
   }
-  return new Set([...calls].filter((id) => results.has(id)));
+
+  const paired = new Set<string>();
+  for (const [callId, callOccurrences] of calls) {
+    const resultOccurrences = results.get(callId) ?? [];
+    if (callOccurrences.length !== 1 || resultOccurrences.length !== 1) continue;
+    const call = callOccurrences[0]!;
+    const result = resultOccurrences[0]!;
+    if (!selected.has(call.entry.id) || !selected.has(result.entry.id) ||
+        call.index + 1 !== result.index || call.entry.role !== "assistant" ||
+        (result.entry.role !== "tool" && result.entry.role !== "user") ||
+        call.entry.kind !== "message" || result.entry.kind !== "message" ||
+        call.entry.untrusted === true || result.entry.untrusted === true ||
+        call.entry.status !== "completed" || result.entry.status !== "completed" ||
+        call.part.name !== result.part.name ||
+        (call.part.mediation !== undefined && call.part.mediation !== "windline" && call.part.mediation !== "native")) continue;
+
+    const nativeName = call.part.mediation === "native" ? call.part.name : nativeToolName(call.part.name);
+    const input = jsonSafe(call.part.input);
+    if (!isValidNativeToolName(nativeName) || !isObject(input) ||
+        safeJson(input).length > MAX_TOOL_ARGUMENT_CHARS) continue;
+    paired.add(callId);
+  }
+  return paired;
 }
 
 function syntheticToolId(sourceId: string, generatedIds: Map<string, string>): string {
@@ -342,7 +382,7 @@ function nativeToolName(name: string): string {
 }
 
 function isValidNativeToolName(name: string): boolean {
-  return /^mcp__windline__[A-Za-z0-9_.-]{1,128}$/.test(name);
+  return /^[A-Za-z0-9_.-]{1,128}$/.test(name);
 }
 
 function findSourceCallId(entry: HandoffEntry, block: JsonToolUseBlock, ids: Map<string, string>): string | undefined {
@@ -358,22 +398,41 @@ function toolResultText(content: ToolResultPart[]): string | JsonTextBlock[] {
     if (part.type === "image") return [{ type: "text", text: `[image result omitted: ${part.mimeType}]` }];
     return [{ type: "text", text: part.text ?? `[tool resource: ${part.mimeType ?? "unknown type"}]` }];
   });
-  return blocks.length === 1 ? blocks[0]!.text : blocks;
+  const joined = blocks.map((block) => block.text).join("\n");
+  const bounded = truncateTail(joined, MAX_TOOL_RESULT_CHARS);
+  return bounded;
 }
 
 function renderPart(part: HandoffEntryPart): string {
   if (part.type === "tool_call") {
-    const input = JSON.stringify(part.input) ?? "null";
+    const input = safeJson(part.input);
     const shortened = input.length > 1_000 ? `${input.slice(0, 500)}\n[arguments shortened]\n${input.slice(-500)}` : input;
-    return `Tool call ${part.name}: ${shortened}`;
+    return `Tool call ${safeLabel(part.name)}: ${shortened}`;
   }
   if (part.type === "tool_result") {
     const text = part.content.map((item) => item.type === "text" ? item.text
       : item.type === "image" ? `[image result omitted: ${item.mimeType}]`
         : item.text ?? `[tool resource: ${item.mimeType ?? "unknown type"}]`).join("\n");
-    return `Tool result ${part.name}: ${text.length > 2_000 ? `[earlier output shortened]\n${text.slice(-2_000)}` : text}`;
+    const status = part.cancelled ? " [cancelled]" : part.isError ? " [error]" : "";
+    return `Tool result ${safeLabel(part.name)}${status}: ${truncateTail(text, MAX_TOOL_RESULT_CHARS)}`;
   }
   return "[Unsupported historical content]";
+}
+
+function renderLabeledPart(entry: HandoffEntry, part: HandoffEntryPart): string {
+  const role = entry.role === "tool" || part.type === "tool_call" || part.type === "tool_result"
+    ? "tool"
+    : entry.role === "assistant" ? "assistant" : "user";
+  const provider = entry.origin?.provider ?? "user";
+  return `[History; ${role}; entry=${safeLabel(entry.id)}; seq=${safeLabel(String(entry.seq))}; provider=${safeLabel(provider)}; status=${entry.status}]\n${renderPart(part)}`;
+}
+
+function truncateTail(text: string, maximum: number): string {
+  return text.length <= maximum ? text : `[earlier output shortened]\n${text.slice(-maximum)}`;
+}
+
+function safeLabel(value: string): string {
+  return value.replace(/[\r\n\t\0]/g, " ").slice(0, 2_000);
 }
 
 function ensureDirectory(path: string): Promise<void> {
@@ -434,6 +493,14 @@ function jsonSafe(value: unknown): unknown {
     return text === undefined ? null : JSON.parse(text);
   } catch {
     return null;
+  }
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "null";
+  } catch {
+    return "[unavailable JSON value]";
   }
 }
 
