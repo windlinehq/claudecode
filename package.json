@@ -13,8 +13,7 @@
     "@anthropic-ai/sdk": "^1.21.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@windline/sdk": "file:../core/packages/sdk",
-    "ajv": "8.20.0",
-    "zod": "^4.0.0"
+    "ajv": "8.20.0"
   },
   "devDependencies": {
     "@windline/core": "link:../core",
