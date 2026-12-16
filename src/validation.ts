@@ -1,0 +1,308 @@
+import Ajv2020 from "ajv/dist/2020.js";
+import type {
+  HandoffEntryPart,
+  InferenceMessageRole,
+  InferenceRunOptions,
+  InferenceRunRequest,
+  InferenceToolSpec,
+} from "@windline/sdk";
+import { ClaudeCodeError } from "./errors.js";
+
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+const ROLES = new Set<InferenceMessageRole>(["user", "assistant", "system", "tool"]);
+const UNSUPPORTED_DRAFT_2020_KEYWORDS = new Set([
+  "contentSchema",
+  "dependentSchemas",
+  "maxContains",
+  "minContains",
+  "prefixItems",
+  "unevaluatedItems",
+  "unevaluatedProperties",
+]);
+const MIME_TYPE = /^[\w.+-]+\/[\w.+-]+$/;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function invalidRequest(): never {
+  throw new ClaudeCodeError("invalid_request", "The inference request is malformed.");
+}
+
+export function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isBase64(value: unknown): value is string {
+  return typeof value === "string" && BASE64.test(value);
+}
+
+function isMimeType(value: unknown): value is string {
+  return typeof value === "string" && MIME_TYPE.test(value);
+}
+
+function requireString(value: unknown): asserts value is string {
+  if (!isString(value)) invalidRequest();
+}
+
+function requireBoolean(value: unknown): void {
+  if (typeof value !== "boolean") invalidRequest();
+}
+
+function validateToolResultPart(value: unknown): void {
+  if (!isObject(value) || typeof value.type !== "string") invalidRequest();
+  if (value.type === "text") {
+    if (typeof value.text !== "string") invalidRequest();
+  } else if (value.type === "image") {
+    if (!isBase64(value.data) || !isMimeType(value.mimeType)) invalidRequest();
+  } else if (value.type === "resource") {
+    if (!isString(value.uri)) invalidRequest();
+    if (value.text !== undefined && typeof value.text !== "string") invalidRequest();
+    if (value.mimeType !== undefined && !isMimeType(value.mimeType)) invalidRequest();
+  } else invalidRequest();
+}
+
+function validateCompactionPart(value: Record<string, unknown>): void {
+  if (value.owner !== "plugin" && value.owner !== "harness") invalidRequest();
+  if (value.owner === "harness") requireString(value.provider);
+  if (value.ownerPluginId !== undefined) requireString(value.ownerPluginId);
+  if (value.summary !== undefined && value.summary !== null && typeof value.summary !== "string") invalidRequest();
+  requireString(value.coversThroughMessageId);
+}
+
+function validateMessagePart(value: unknown, handoff: boolean): void {
+  if (!isObject(value) || typeof value.type !== "string") invalidRequest();
+  switch (value.type) {
+    case "text":
+    case "reasoning":
+      if (typeof value.text !== "string") invalidRequest();
+      return;
+    case "image":
+    case "file":
+      if (handoff || !isBase64(value.data) || !isMimeType(value.mimeType)) invalidRequest();
+      if (value.name !== undefined && typeof value.name !== "string") invalidRequest();
+      return;
+    case "attachment_ref":
+      if (!handoff || !isString(value.attachmentId) || (value.kind !== "image" && value.kind !== "file") ||
+          !isMimeType(value.mimeType) || typeof value.sizeBytes !== "number" || !Number.isFinite(value.sizeBytes) || value.sizeBytes < 0) invalidRequest();
+      if (value.name !== undefined && typeof value.name !== "string") invalidRequest();
+      if ((value.kind === "image") !== (value.mimeType as string).toLowerCase().startsWith("image/")) invalidRequest();
+      return;
+    case "tool_call":
+      requireString(value.callId);
+      requireString(value.name);
+      if (value.mediation !== undefined && value.mediation !== "windline" && value.mediation !== "native") invalidRequest();
+      return;
+    case "tool_result":
+      requireString(value.callId);
+      requireString(value.name);
+      if (!Array.isArray(value.content)) invalidRequest();
+      for (const part of value.content) validateToolResultPart(part);
+      if (value.isError !== undefined) requireBoolean(value.isError);
+      if (value.cancelled !== undefined) requireBoolean(value.cancelled);
+      if (value.errorCode !== undefined && !isString(value.errorCode)) invalidRequest();
+      return;
+    case "compaction":
+      validateCompactionPart(value);
+      return;
+    default:
+      invalidRequest();
+  }
+}
+
+function validateToolSpecs(value: unknown): asserts value is InferenceToolSpec[] {
+  if (!Array.isArray(value)) invalidRequest();
+  const names = new Set<string>();
+  for (const spec of value) {
+    if (!isObject(spec) || !isString(spec.name) || names.has(spec.name) || typeof spec.description !== "string" || !isObject(spec.inputSchema)) invalidRequest();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(spec.name)) invalidRequest();
+    names.add(spec.name);
+    compileSchema(spec.inputSchema);
+  }
+}
+
+function validateHandoffPart(part: unknown): part is HandoffEntryPart {
+  validateMessagePart(part, true);
+  return true;
+}
+
+function validateHandoff(value: unknown, options: InferenceRunOptions): void {
+  if (!isObject(value) || value.version !== 1 || !isString(value.sessionId) || !Array.isArray(value.entries) || !Array.isArray(value.tools)) invalidRequest();
+  if (!isObject(value.target) || !isString(value.target.provider) || !isString(value.target.model)) invalidRequest();
+  if (value.target.effort !== undefined && !EFFORTS.includes(value.target.effort as (typeof EFFORTS)[number])) invalidRequest();
+  if (value.target.fast !== undefined && typeof value.target.fast !== "boolean") invalidRequest();
+  if (value.runId !== undefined && !isString(value.runId)) invalidRequest();
+  if (value.systemPromptHash !== undefined && typeof value.systemPromptHash !== "string") invalidRequest();
+  if (value.previous !== undefined) {
+    if (!isObject(value.previous) || !isString(value.previous.provider) || !isString(value.previous.model) ||
+        !isString(value.previous.lastEntryId) || typeof value.previous.providerChanged !== "boolean" || typeof value.previous.modelChanged !== "boolean") invalidRequest();
+    if (value.previous.runId !== undefined && !isString(value.previous.runId)) invalidRequest();
+  }
+  if (value.estimates !== undefined) {
+    if (!isObject(value.estimates) || Object.values(value.estimates).some((estimate) => typeof estimate !== "number" || !Number.isFinite(estimate) || estimate < 0)) invalidRequest();
+  }
+  validateToolSpecs(value.tools);
+
+  if (!isObject(value.input) || !isString(value.input.fromEntryId) || value.entries.length === 0) invalidRequest();
+  const ids = new Set<string>();
+  let previousSeq = -Infinity;
+  let compactionSeen = false;
+  let attachmentRefs = false;
+  let inputIndex = -1;
+  for (const [index, entry] of value.entries.entries()) {
+    if (!isObject(entry) || !isString(entry.id) || ids.has(entry.id) || !Number.isSafeInteger(entry.seq) || (entry.seq as number) < 0 || (entry.seq as number) <= previousSeq ||
+        typeof entry.role !== "string" || !ROLES.has(entry.role as InferenceMessageRole) ||
+        (entry.kind !== "message" && entry.kind !== "compaction") ||
+        (entry.status !== "completed" && entry.status !== "interrupted" && entry.status !== "cancelled") ||
+        !Array.isArray(entry.parts) || !isString(entry.hash) || typeof entry.createdAt !== "number" || !Number.isFinite(entry.createdAt) || entry.createdAt < 0) invalidRequest();
+    if (entry.untrusted !== undefined && typeof entry.untrusted !== "boolean") invalidRequest();
+    if (entry.origin !== undefined) {
+      if (!isObject(entry.origin) || !isString(entry.origin.provider) || !isString(entry.origin.model)) invalidRequest();
+      if (entry.origin.runId !== undefined && !isString(entry.origin.runId)) invalidRequest();
+    }
+    if (entry.kind === "compaction") {
+      if (index !== 0 || compactionSeen) invalidRequest();
+      compactionSeen = true;
+    }
+    for (const part of entry.parts) {
+      validateHandoffPart(part);
+      if (isObject(part) && part.type === "attachment_ref") attachmentRefs = true;
+    }
+    if (entry.id === value.input.fromEntryId) inputIndex = index;
+    ids.add(entry.id);
+    previousSeq = entry.seq as number;
+  }
+  if (inputIndex !== value.entries.length - 1) invalidRequest();
+  if (attachmentRefs && typeof options.attachments?.read !== "function") invalidRequest();
+  if (value.tools.length > 0 && (!options.tools || typeof options.tools.call !== "function" || options.tools.list().length === 0)) invalidRequest();
+}
+
+function validatePlainMessages(value: unknown): void {
+  if (!Array.isArray(value) || value.length === 0) invalidRequest();
+  const ids = new Set<string>();
+  for (const message of value) {
+    if (!isObject(message) || !isString(message.id) || ids.has(message.id) || typeof message.role !== "string" || !ROLES.has(message.role as InferenceMessageRole) || !Array.isArray(message.parts)) invalidRequest();
+    if (message.untrusted !== undefined && typeof message.untrusted !== "boolean") invalidRequest();
+    if (message.providerHint !== undefined) {
+      if (!isObject(message.providerHint) || !isString(message.providerHint.provider) || !isString(message.providerHint.model)) invalidRequest();
+    }
+    for (const part of message.parts) validateMessagePart(part, false);
+    ids.add(message.id);
+  }
+}
+
+export function validateRequest(value: unknown, options: InferenceRunOptions = {}): asserts value is InferenceRunRequest {
+  if (!isObject(value) || !isString(value.model) || !value.model.trim()) invalidRequest();
+  if (Boolean(value.messages) === Boolean(value.handoff)) invalidRequest();
+  if (value.effort !== undefined && !EFFORTS.includes(value.effort as (typeof EFFORTS)[number])) invalidRequest();
+  if (value.maxOutputTokens !== undefined && (!Number.isSafeInteger(value.maxOutputTokens) || (value.maxOutputTokens as number) < 1)) invalidRequest();
+  for (const field of ["runId", "ownerUserId", "delegation", "cacheKey", "workspaceDir", "systemPrompt"] as const) {
+    if (value[field] !== undefined && typeof value[field] !== "string") invalidRequest();
+  }
+  if (value.workspaceDir !== undefined && !(value.workspaceDir as string).trim()) invalidRequest();
+  for (const field of ["fast", "allowNativeTools"] as const) {
+    if (value[field] !== undefined && typeof value[field] !== "boolean") invalidRequest();
+  }
+  if (options.attachments !== undefined && typeof options.attachments.read !== "function") invalidRequest();
+  if (value.messages !== undefined) validatePlainMessages(value.messages);
+  if (value.handoff !== undefined) validateHandoff(value.handoff, options);
+  if (options.tools !== undefined) {
+    if (typeof options.tools.list !== "function" || typeof options.tools.call !== "function") invalidRequest();
+    validateToolSpecs(options.tools.list());
+  }
+  if (value.outputSchema !== undefined) {
+    if (!isObject(value.outputSchema)) invalidRequest();
+    compileSchema(value.outputSchema);
+    normalizeOutputSchema(value.outputSchema);
+  }
+}
+
+export function compileSchema(schema: Record<string, unknown>): (value: unknown) => boolean {
+  try {
+    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
+    return ajv.compile(schema);
+  } catch {
+    throw new ClaudeCodeError("invalid_request", "The supplied JSON Schema 2020-12 document is invalid.");
+  }
+}
+
+function rewriteDefinitionsRef(ref: string): string {
+  const prefix = "#/$defs/";
+  return ref.startsWith(prefix) ? `#/definitions/${ref.slice(prefix.length)}` : ref;
+}
+
+const SCHEMA_MAP_KEYWORDS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+const SCHEMA_SINGLE_KEYWORDS = new Set([
+  "items",
+  "additionalProperties", "additionalItems", "propertyNames", "contains", "not", "if", "then", "else", "contentSchema",
+  "unevaluatedItems", "unevaluatedProperties",
+]);
+const SCHEMA_ARRAY_KEYWORDS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
+
+function normalizeSchemaNode(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeSchemaNode);
+  if (!isObject(value)) return value;
+  const result: Record<string, unknown> = {};
+  let dependentRequired: Record<string, unknown> | undefined;
+  for (const [key, child] of Object.entries(value)) {
+    if (UNSUPPORTED_DRAFT_2020_KEYWORDS.has(key)) {
+      throw new ClaudeCodeError("invalid_request", `The supplied JSON Schema uses an unsupported keyword: ${key}.`);
+    }
+    if (key === "$schema") continue;
+    if (key === "$ref" && typeof child === "string") {
+      result[key] = rewriteDefinitionsRef(child);
+      continue;
+    }
+    if (SCHEMA_MAP_KEYWORDS.has(key) && isObject(child)) {
+      const normalizedKey = key === "$defs" ? "definitions" : key;
+      const existing = result[normalizedKey];
+      const normalized: Record<string, unknown> = isObject(existing) ? { ...existing } : {};
+      for (const [fieldName, fieldSchema] of Object.entries(child)) {
+        if (Object.hasOwn(normalized, fieldName) && JSON.stringify(normalized[fieldName]) !== JSON.stringify(fieldSchema)) {
+          throw new ClaudeCodeError("invalid_request", "The supplied JSON Schema has conflicting $defs and definitions entries.");
+        }
+        normalized[fieldName] = normalizeSchemaNode(fieldSchema);
+      }
+      result[normalizedKey] = normalized;
+      continue;
+    }
+    if (key === "dependencies" && isObject(child)) {
+      const normalized: Record<string, unknown> = {};
+      for (const [fieldName, dependency] of Object.entries(child)) {
+        normalized[fieldName] = isObject(dependency) ? normalizeSchemaNode(dependency) : dependency;
+      }
+      result.dependencies = normalized;
+      continue;
+    }
+    if (key === "dependentRequired" && isObject(child)) {
+      dependentRequired = child;
+      continue;
+    }
+    if (SCHEMA_SINGLE_KEYWORDS.has(key)) {
+      result[key] = normalizeSchemaNode(child);
+      continue;
+    }
+    if (SCHEMA_ARRAY_KEYWORDS.has(key) && Array.isArray(child)) {
+      result[key] = child.map(normalizeSchemaNode);
+      continue;
+    }
+    result[key] = child;
+  }
+  if (dependentRequired) {
+    const dependencies = isObject(result.dependencies) ? result.dependencies : {};
+    for (const [name, required] of Object.entries(dependentRequired)) {
+      const prior = dependencies[name];
+      if (prior !== undefined && !Array.isArray(prior)) {
+        throw new ClaudeCodeError("invalid_request", "The supplied JSON Schema uses dependentRequired with an incompatible dependencies entry.");
+      }
+      dependencies[name] = [...new Set([...(Array.isArray(prior) ? prior : []), ...(Array.isArray(required) ? required : [])])];
+    }
+    result.dependencies = dependencies;
+  }
+  return result;
+}
+
+export function normalizeOutputSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  return normalizeSchemaNode(schema) as Record<string, unknown>;
+}

@@ -44,6 +44,7 @@ function normalizeModel(model: ClaudeModelInfo): ModelInfo | undefined {
       description: model.description,
       ...(model.resolvedModel ? { resolvedModel: model.resolvedModel } : {}),
       ...(typeof model.supportsEffort === "boolean" ? { supportsEffort: model.supportsEffort } : {}),
+      ...(typeof model.supportsAdaptiveThinking === "boolean" ? { supportsAdaptiveThinking: model.supportsAdaptiveThinking } : {}),
     },
   };
 }
@@ -83,19 +84,18 @@ export async function fetchModels(
   }
   const queryOptions = { ...options, abortController: controller };
   let query: Query | undefined;
-  let firstMessage: Promise<unknown> | undefined;
   try {
     query = factory({ prompt: idlePrompt(controller.signal), options: queryOptions });
-    firstMessage = query.next().catch(() => undefined);
-    const models = await query.supportedModels();
+    void query.next().catch(() => undefined);
+    const models = await Promise.race([query.supportedModels(), waitUntilClosed(controller.signal).then(() => [])]);
+    if (controller.signal.aborted || models.length === 0) return [];
     return mapModels(models);
   } finally {
     controller.abort();
     if (query) {
-      try { query.close(); }
+      try { query.close(); } catch { /* Discovery cleanup must not replace its result. */ }
       finally { onClose?.(query); }
     }
     signal?.removeEventListener("abort", abort);
-    await firstMessage;
   }
 }

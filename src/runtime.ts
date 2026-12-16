@@ -1,4 +1,5 @@
-import { chmod, lstat, mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, lstat, mkdir, open, readFile, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   query as sdkQuery,
@@ -11,7 +12,6 @@ import {
   type SDKSystemMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import Ajv2020 from "ajv/dist/2020.js";
 import type {
   CallInfo,
   InferenceError,
@@ -21,6 +21,7 @@ import type {
   InferenceRunResult,
   InferenceScopeProvider,
   InferenceStreamEvent,
+  InferenceToolSpec,
   ModelInfo,
   ProviderCapabilities,
   ReasoningEffort,
@@ -35,10 +36,15 @@ import { type AuthResolution, type ClaudeCodeConfig, minimalEnvironment, resolve
 import { ClaudeCodeError, errorForSdkFailure, isResumeFailure, toInferenceError } from "./errors.js";
 import { fetchModels, type QueryFactory } from "./models.js";
 import { makeToolServer, windlineToolNames } from "./tools.js";
+import { compileSchema, isObject, normalizeOutputSchema, validateRequest } from "./validation.js";
 
 const PROVIDER = "windline-claudecode";
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-const HAIKU_ID = "claude-haiku-5-5";
+const FAILED_TERMINAL_REASONS = new Set([
+  "prompt_too_long", "image_error", "blocking_limit", "five_hour_line_reached", "rapid_refill_breaker",
+  "model_error", "api_error", "malformed_tool_use_exhausted", "max_turns", "budget_exhausted",
+  "structured_output_retry_exhausted", "turn_setup_failed", "tool_deferred_unavailable",
+]);
 
 type PreparedTurn = Awaited<ReturnType<typeof prepareTurn>>;
 
@@ -53,87 +59,8 @@ type AttemptResult = {
   nativeSessionId?: string;
 };
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
   try { callback?.(event); } catch { /* Consumer callbacks must not break stream settlement. */ }
-}
-
-function validateRequest(req: InferenceRunRequest): void {
-  if (!req || typeof req !== "object" || typeof req.model !== "string" || !req.model.trim()) {
-    throw new ClaudeCodeError("invalid_request", "A model id is required.");
-  }
-  if (Boolean(req.messages) === Boolean(req.handoff)) {
-    throw new ClaudeCodeError("invalid_request", "Exactly one of messages or handoff is required.");
-  }
-  if (req.effort !== undefined && !EFFORTS.includes(req.effort)) {
-    throw new ClaudeCodeError("invalid_request", "Unsupported reasoning effort.");
-  }
-  if (req.maxOutputTokens !== undefined && (!Number.isInteger(req.maxOutputTokens) || req.maxOutputTokens < 1)) {
-    throw new ClaudeCodeError("invalid_request", "maxOutputTokens must be a positive integer.");
-  }
-  if (req.messages) {
-    if (!Array.isArray(req.messages) || req.messages.length === 0) throw new ClaudeCodeError("invalid_request", "messages must contain at least one message.");
-    for (const message of req.messages) {
-      if (!message || typeof message.id !== "string" || !Array.isArray(message.parts)) throw new ClaudeCodeError("invalid_request", "Invalid inference message.");
-    }
-  }
-  if (req.handoff) {
-    if (req.handoff.version !== 1 || typeof req.handoff.sessionId !== "string" || !req.handoff.sessionId || !Array.isArray(req.handoff.entries)) {
-      throw new ClaudeCodeError("invalid_request", "Invalid context handoff.");
-    }
-    if (!req.handoff.input || typeof req.handoff.input.fromEntryId !== "string") {
-      throw new ClaudeCodeError("invalid_request", "Context handoff input is missing its entry boundary.");
-    }
-  }
-  if (req.outputSchema !== undefined) compileSchema(req.outputSchema);
-}
-
-function compileSchema(schema: Record<string, unknown>): (value: unknown) => boolean {
-  try {
-    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
-    return ajv.compile(schema);
-  } catch {
-    throw new ClaudeCodeError("invalid_request", "outputSchema is not a valid JSON Schema 2020-12 document.");
-  }
-}
-
-const unsupportedDraft20Keywords = new Set([
-  "contentSchema",
-  "dependentSchemas",
-  "maxContains",
-  "minContains",
-  "prefixItems",
-  "unevaluatedItems",
-  "unevaluatedProperties",
-]);
-
-function normalizeOutputSchema(schema: Record<string, unknown>): Record<string, unknown> {
-  const walk = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(walk);
-    if (!isObject(value)) return value;
-    const result: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(value)) {
-      if (key === "$schema") continue;
-      if (unsupportedDraft20Keywords.has(key)) {
-        throw new ClaudeCodeError("invalid_request", `outputSchema uses a keyword unsupported by Claude structured output: ${key}.`);
-      }
-      const normalizedKey = key === "$defs" ? "definitions" : key;
-      let normalizedValue = walk(child);
-      if (key === "$ref" && typeof child === "string") normalizedValue = child.replace(/^#\/$defs\//, "#/definitions/");
-      if (key === "dependentRequired" && isObject(child)) {
-        const dependencies = isObject(result.dependencies) ? result.dependencies : {};
-        for (const [name, required] of Object.entries(child)) dependencies[name] = required;
-        result.dependencies = dependencies;
-        continue;
-      }
-      result[normalizedKey] = normalizedValue;
-    }
-    return result;
-  };
-  return walk(schema) as Record<string, unknown>;
 }
 
 function effortFor(model: ModelInfo | undefined, requested: ReasoningEffort | undefined): ReasoningEffort | undefined {
@@ -226,7 +153,10 @@ export class ClaudeCodeRuntime {
   private modelCache?: { loadedAt: number; authKey: string; models: ModelInfo[] };
   private readonly activeQueries = new Set<Query>();
   private readonly activeControllers = new Set<AbortController>();
+  private readonly queryDrainWaiters = new Set<() => void>();
   private readonly makeQuery: QueryFactory;
+  private scratchDir?: string;
+  private scratchOwner?: string;
 
   constructor(queryFactory: QueryFactory = sdkQuery) {
     this.makeQuery = queryFactory;
@@ -242,10 +172,20 @@ export class ClaudeCodeRuntime {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.modelCache = undefined;
     for (const controller of this.activeControllers) controller.abort();
-    for (const query of this.activeQueries) query.close();
-    this.activeQueries.clear();
-    this.activeControllers.clear();
+    for (const query of this.activeQueries) {
+      try { query.close(); } catch { /* Shutdown continues after an SDK close error. */ }
+    }
+    if (this.activeQueries.size > 0) {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        new Promise<void>((resolve) => this.queryDrainWaiters.add(resolve)),
+        new Promise<void>((resolve) => { timeout = setTimeout(resolve, 1_000); }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+    }
+    if (this.activeQueries.size === 0) await this.cleanupScratch();
   }
 
   scope(): InferenceScopeProvider {
@@ -268,11 +208,7 @@ export class ClaudeCodeRuntime {
   private async ensureRuntimeDirectories(dataDir: string): Promise<void> {
     const directories = [
       join(dataDir, "scratch"),
-      join(dataDir, "scratch", "tmp"),
       join(dataDir, "scratch", "home"),
-      join(dataDir, "scratch", "xdg-config"),
-      join(dataDir, "scratch", "xdg-cache"),
-      join(dataDir, "scratch", "xdg-data"),
       join(dataDir, "sessions"),
       join(dataDir, "sessions", "claude-home"),
     ];
@@ -281,6 +217,60 @@ export class ClaudeCodeRuntime {
       const stat = await lstat(path);
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ClaudeCodeError("provider_unavailable", "Claude isolation directories must be real directories.");
       await chmod(path, 0o700);
+    }
+    const root = join(dataDir, "scratch", `runtime-${randomUUID()}`);
+    await mkdir(root, { mode: 0o700 });
+    const owner = randomUUID();
+    try {
+      const marker = await open(join(root, ".windline-owner"), "wx", 0o600);
+      try { await marker.writeFile(owner, "utf8"); }
+      finally { await marker.close(); }
+      this.scratchDir = root;
+      this.scratchOwner = owner;
+      for (const name of ["tmp", "xdg-config", "xdg-cache", "xdg-data"]) {
+        const path = join(root, name);
+        await mkdir(path, { mode: 0o700 });
+        const stat = await lstat(path);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ClaudeCodeError("provider_unavailable", "Claude isolation directories must be real directories.");
+        await chmod(path, 0o700);
+      }
+    } catch (error) {
+      await this.cleanupScratch();
+      throw error;
+    }
+  }
+
+  private async cleanupScratch(): Promise<void> {
+    const root = this.scratchDir;
+    const owner = this.scratchOwner;
+    if (!root || !owner) return;
+    try {
+      const stat = await lstat(root);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+      if (await readFile(join(root, ".windline-owner"), "utf8") !== owner) return;
+      await rm(root, { recursive: true, force: false });
+      this.scratchDir = undefined;
+      this.scratchOwner = undefined;
+    } catch {
+      // Keep scratch data when ownership or filesystem state cannot be verified.
+    }
+  }
+
+  private removeQuery(query: Query): void {
+    this.activeQueries.delete(query);
+    if (this.activeQueries.size === 0) {
+      for (const resolve of this.queryDrainWaiters) resolve();
+      this.queryDrainWaiters.clear();
+    }
+  }
+
+  private async validateWorkspaceDir(workspaceDir: string | undefined): Promise<void> {
+    if (workspaceDir === undefined) return;
+    try {
+      const workspaceStat = await stat(resolve(workspaceDir));
+      if (!workspaceStat.isDirectory()) throw new Error("invalid workspace directory");
+    } catch {
+      throw new ClaudeCodeError("invalid_request", "workspaceDir must be an existing directory.");
     }
   }
 
@@ -332,6 +322,10 @@ export class ClaudeCodeRuntime {
   private async run(call: CallInfo, original: InferenceRunRequest, options: InferenceRunOptions = {}): Promise<InferenceRunResult> {
     const runId = original?.runId;
     let finished = false;
+    const publish = (event: InferenceStreamEvent): void => {
+      if (!finished && !options.signal?.aborted && !this.closed) safeCallback(options.onEvent, event);
+    };
+    const eventOptions: InferenceRunOptions = { ...options, onEvent: publish };
     const finish = (result: InferenceRunResult): InferenceRunResult => {
       if (finished) return result;
       finished = true;
@@ -350,7 +344,12 @@ export class ClaudeCodeRuntime {
     if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
     try {
       this.requireReady();
-      validateRequest(original);
+      const toolSpecs = options.tools?.list() ?? [];
+      const validatedOptions: InferenceRunOptions = options.tools
+        ? { ...eventOptions, tools: { list: () => toolSpecs, call: options.tools.call.bind(options.tools) } }
+        : eventOptions;
+      validateRequest(original, validatedOptions);
+      await this.validateWorkspaceDir(original.workspaceDir);
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools === true) {
@@ -370,7 +369,7 @@ export class ClaudeCodeRuntime {
         ...(original.maxOutputTokens ? { maxOutputTokens: original.maxOutputTokens } : {}),
         messageCount: original.handoff?.entries.length ?? original.messages?.length ?? 0,
         hasSystemPrompt: Boolean(original.systemPrompt),
-        hasTools: Boolean(options.tools?.list().length || original.handoff?.tools.length),
+        hasTools: Boolean(toolSpecs.length || original.handoff?.tools.length),
         hasOutputSchema: Boolean(original.outputSchema),
         allowNativeTools: original.allowNativeTools === true,
       };
@@ -383,8 +382,8 @@ export class ClaudeCodeRuntime {
         if (Object.hasOwn(data, "fast")) effective.fast = data.fast as boolean | undefined;
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
-          validateRequest(effective);
-          result = await this.executeRun(effective, options);
+          validateRequest(effective, validatedOptions);
+          result = await this.executeRun(effective, validatedOptions, toolSpecs);
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -394,7 +393,14 @@ export class ClaudeCodeRuntime {
         return result ? runEndSummary(result) : { reason: "error" };
       }, { editableFields: ["/model", "/effort", "/fast", "/maxOutputTokens"] });
 
-      if (!result && options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
+      if (options.signal?.aborted || this.closed) {
+        return finish({
+          reason: "cancelled",
+          text: result?.text ?? "",
+          ...(result?.reasoning ? { reasoning: result.reasoning } : {}),
+          ...(result?.usage ? { usage: result.usage } : {}),
+        });
+      }
       if (emitted.cancelled || !result) {
         const error: InferenceError = { code: "permission_denied", message: "Inference run was rejected by a policy check.", retryable: false };
         return finish({ reason: "error", text: "", error });
@@ -407,7 +413,7 @@ export class ClaudeCodeRuntime {
     }
   }
 
-  private async executeRun(req: InferenceRunRequest, options: InferenceRunOptions): Promise<InferenceRunResult> {
+  private async executeRun(req: InferenceRunRequest, options: InferenceRunOptions, toolSpecs: readonly InferenceToolSpec[]): Promise<InferenceRunResult> {
     const controller = new AbortController();
     this.activeControllers.add(controller);
     const abort = () => controller.abort();
@@ -416,6 +422,9 @@ export class ClaudeCodeRuntime {
     let prepared: PreparedTurn | undefined;
     try {
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
+      const cwd = req.workspaceDir ? resolve(req.workspaceDir) : join(this.context!.dataDir, "scratch", "home");
+      if (req.workspaceDir) await this.validateWorkspaceDir(req.workspaceDir);
+      if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const auth = await resolveAuth(this.context!, this.config);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const models = await this.getModels(auth, controller.signal);
@@ -423,12 +432,13 @@ export class ClaudeCodeRuntime {
       const model = models.find((item) => item.id === req.model || item.metadata?.resolvedModel === req.model);
       if (!model && !auth.baseUrl) throw new ClaudeCodeError("model_not_found", "The selected model is not in Claude Code's available model list.");
       const effortUsed = effortFor(model, req.effort);
-      const cwd = req.workspaceDir ? resolve(req.workspaceDir) : join(this.context!.dataDir, "scratch", "home");
-      await mkdir(cwd, { recursive: true, mode: 0o700 });
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      prepared = await prepareTurn({
+      const systemPromptMode = this.config.systemPromptMode ?? "custom";
+      const prepareArgs = {
         dataDir: this.context!.dataDir,
         cwd,
+        contextWindow: model?.contextWindow,
+        systemPromptMode,
         authKey: auth.fingerprint,
         req,
         opts: options,
@@ -436,15 +446,16 @@ export class ClaudeCodeRuntime {
           ...(this.config.handoffTokenCap === undefined ? {} : { handoffTokenCap: this.config.handoffTokenCap }),
           ...(this.config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: this.config.sessionCacheTtlDays }),
         },
-      });
+      };
+      prepared = await prepareTurn(prepareArgs);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const outputValidator = req.outputSchema ? compileSchema(req.outputSchema) : undefined;
-      const queryOptions = await this.baseOptions(auth, this.context!.dataDir, cwd, controller, req, effortUsed);
+      const queryOptions = await this.baseOptions(auth, this.context!.dataDir, cwd, controller, req, effortUsed, model);
       let attempt = this.attemptFromPrepared(prepared);
       let attemptResult: AttemptResult;
       const resumeProgress = { hasOutputOrToolCall: false };
       try {
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, resumeProgress);
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, resumeProgress, toolSpecs);
       } catch (error) {
         if (!attempt.resume || controller.signal.aborted || !isResumeFailure(error)) throw error;
         if (resumeProgress.hasOutputOrToolCall) {
@@ -452,7 +463,7 @@ export class ClaudeCodeRuntime {
         }
         const fallback = await prepared.fallback();
         attempt = { content: fallback.content, ...(fallback.sessionId ? { sessionId: fallback.sessionId } : {}) };
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false });
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs);
       }
 
       if (attemptResult.result.reason === "stop" || attemptResult.result.reason === "length") {
@@ -484,13 +495,13 @@ export class ClaudeCodeRuntime {
     effortUsed: ReasoningEffort | undefined,
     outputValidator: ((value: unknown) => boolean) | undefined,
     progress: { hasOutputOrToolCall: boolean },
+    toolSpecs: readonly InferenceToolSpec[],
   ): Promise<AttemptResult> {
     if (signal.aborted) return { result: { reason: "cancelled", text: "" } };
     const allowedNativeTools = req.allowNativeTools === true ? this.config.nativeTools ?? [] : [];
-    const toolSpecs = runOptions.tools?.list() ?? [];
     const emit = (event: InferenceStreamEvent) => {
       if (["text_delta", "reasoning_delta", "tool_call_start", "tool_call_end"].includes(event.type)) progress.hasOutputOrToolCall = true;
-      safeCallback(runOptions.onEvent, event);
+      runOptions.onEvent?.(event);
     };
     const server = makeToolServer(runOptions.tools, emit, signal, toolSpecs);
     const queryOptions: Options = {
@@ -512,6 +523,7 @@ export class ClaudeCodeRuntime {
     let nativeSessionId: string | undefined;
     let currentContextTokens: number | undefined;
     let partialUsage: TokenUsage | undefined;
+    let sdkAborted = false;
 
     try {
       for await (const message of query) {
@@ -526,18 +538,15 @@ export class ClaudeCodeRuntime {
         }
         if (message.type === "assistant") {
           const assistant = message as SDKAssistantMessage;
+          if ((assistant as unknown as Record<string, unknown>).aborted === true) sdkAborted = true;
           if (assistant.error) {
             sdkAssistantError = assistant.error;
             sdkAssistantErrorMessage = assistant;
           }
-          if (assistant.parent_tool_use_id === null && Array.isArray(assistant.message.content) && assistant.message.content.some((block) => {
-            const type = (block as unknown as Record<string, unknown>).type;
-            return type === "text" || type === "thinking" || type === "tool_use";
-          })) progress.hasOutputOrToolCall = true;
           const contextTokens = contextTokensFromAssistant(assistant);
           if (contextTokens !== undefined) currentContextTokens = contextTokens;
           partialUsage = usageFromRaw(assistant.message.usage, currentContextTokens) ?? partialUsage;
-          this.handleAssistantTools(assistant, allowedNativeTools, nativeCalls, emit);
+          this.handleAssistantTools(assistant, nativeCalls, emit);
           continue;
         }
         if (message.type === "user") {
@@ -553,11 +562,13 @@ export class ClaudeCodeRuntime {
     } catch (error) {
       if (!signal.aborted && !sdkResult) throw error;
     } finally {
-      this.activeQueries.delete(query);
-      query.close();
+      this.removeQuery(query);
+      try { query.close(); } catch { /* Query cleanup must not replace the settled SDK result. */ }
     }
 
-    if (signal.aborted) {
+    const terminalReason = (sdkResult as unknown as Record<string, unknown> | undefined)?.terminal_reason;
+    const resultWasAborted = terminalReason === "aborted_streaming" || terminalReason === "aborted_tools";
+    if (signal.aborted || sdkAborted || resultWasAborted) {
       const usage = sdkResult ? sdkUsage(sdkResult, currentContextTokens) : partialUsage;
       const partial: InferenceRunResult = {
         reason: "cancelled",
@@ -576,14 +587,23 @@ export class ClaudeCodeRuntime {
         progress.hasOutputOrToolCall ? "resume_fallback_unsafe" : "session_resume_failed",
       );
     }
-    if (sdkResult.subtype !== "success" || sdkResult.is_error) {
+    if (sdkResult.subtype !== "success" || sdkResult.is_error || FAILED_TERMINAL_REASONS.has(String(terminalReason))) {
       const usage = sdkUsage(sdkResult, currentContextTokens);
-      const resultStatus = (sdkResult as unknown as Record<string, unknown>).api_error_status;
+      const resultFields = sdkResult as unknown as Record<string, unknown>;
+      const assistantFields = sdkAssistantErrorMessage as unknown as Record<string, unknown> | undefined;
+      const rawStatus = resultFields.api_error_status ?? assistantFields?.api_error_status;
+      const resultStatus = typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+        ? rawStatus
+        : undefined;
       const mapped = errorForSdkFailure({
-        code: sdkAssistantError ?? (sdkResult.subtype === "success" ? "unknown" : sdkResult.subtype),
-        status: typeof resultStatus === "number" ? resultStatus : undefined,
+        code: (typeof resultFields.startup_failure_reason === "string" ? resultFields.startup_failure_reason : undefined) ??
+          (typeof resultFields.terminal_reason === "string" ? resultFields.terminal_reason : undefined) ??
+          sdkAssistantError ?? (sdkResult.subtype === "success" ? "unknown" : sdkResult.subtype),
+        status: resultStatus,
         message: findStructuredOutputError(sdkResult, sdkAssistantErrorMessage),
         signalAborted: signal.aborted,
+        startupFailureReason: resultFields.startup_failure_reason,
+        terminalReason: resultFields.terminal_reason,
       });
       return {
         result: {
@@ -597,8 +617,8 @@ export class ClaudeCodeRuntime {
       };
     }
 
-    let text = textParts.join("");
-    if (typeof sdkResult.result === "string") text = sdkResult.result;
+    const streamedText = textParts.join("");
+    const text = streamedText || (typeof sdkResult.result === "string" ? sdkResult.result : "");
     const usage = sdkUsage(sdkResult, currentContextTokens);
     let structuredOutput: unknown;
     if (req.outputSchema !== undefined) {
@@ -645,7 +665,6 @@ export class ClaudeCodeRuntime {
 
   private handleAssistantTools(
     message: SDKAssistantMessage,
-    allowedNativeTools: string[],
     active: Map<string, { name: string; input: unknown }>,
     callback: InferenceRunOptions["onEvent"],
   ): void {
@@ -653,7 +672,7 @@ export class ClaudeCodeRuntime {
     for (const content of message.message.content as unknown as Record<string, unknown>[]) {
       if (content.type !== "tool_use" || typeof content.name !== "string" || typeof content.id !== "string") continue;
       const name = content.name;
-      if (name.startsWith("mcp__windline__") || name === "StructuredOutput" || !allowedNativeTools.includes(name)) continue;
+      if (name.startsWith("mcp__windline__") || name === "StructuredOutput") continue;
       if (active.has(content.id)) continue;
       const input = content.input;
       active.set(content.id, { name, input });
@@ -695,8 +714,8 @@ export class ClaudeCodeRuntime {
   private async getModels(auth: AuthResolution, signal?: AbortSignal): Promise<ModelInfo[]> {
     if (this.modelCache && this.modelCache.authKey === auth.fingerprint && Date.now() - this.modelCache.loadedAt < 60_000) return this.modelCache.models;
     const options = await this.baseOptions(auth, this.context!.dataDir, this.context!.dataDir, undefined);
-    const models = await fetchModels((params) => this.trackQuery(params), options, signal, (query) => this.activeQueries.delete(query));
-    this.modelCache = { loadedAt: Date.now(), authKey: auth.fingerprint, models };
+    const models = await fetchModels((params) => this.trackQuery(params), options, signal, (query) => this.removeQuery(query));
+    if (!this.closed && !signal?.aborted && models.length > 0) this.modelCache = { loadedAt: Date.now(), authKey: auth.fingerprint, models };
     return models;
   }
 
@@ -707,16 +726,18 @@ export class ClaudeCodeRuntime {
     controller: AbortController | undefined,
     req?: InferenceRunRequest,
     effortUsed?: ReasoningEffort,
+    modelInfo?: ModelInfo,
   ): Promise<Options> {
     const configDir = auth.configDir;
-    const tmpDir = join(dataDir, "scratch", "tmp");
+    const scratchDir = this.scratchDir ?? join(dataDir, "scratch");
+    const tmpDir = join(scratchDir, "tmp");
     const extraEnv = { ...auth.environment };
     if (req?.maxOutputTokens !== undefined) extraEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(req.maxOutputTokens);
     const env = minimalEnvironment(configDir, tmpDir, {
       ...extraEnv,
-      XDG_CONFIG_HOME: join(dataDir, "scratch", "xdg-config"),
-      XDG_CACHE_HOME: join(dataDir, "scratch", "xdg-cache"),
-      XDG_DATA_HOME: join(dataDir, "scratch", "xdg-data"),
+      XDG_CONFIG_HOME: join(scratchDir, "xdg-config"),
+      XDG_CACHE_HOME: join(scratchDir, "xdg-cache"),
+      XDG_DATA_HOME: join(scratchDir, "xdg-data"),
     });
     const nativeToolsAllowed = req?.allowNativeTools === true ? this.config.nativeTools ?? [] : [];
     const options: Options = {
@@ -732,7 +753,9 @@ export class ClaudeCodeRuntime {
       permissionPrompts: "none",
       tools: nativeToolsAllowed,
       allowedTools: [...nativeToolsAllowed],
-      systemPrompt: { type: "custom", prompt: req?.systemPrompt ?? "", snapshot: false },
+      systemPrompt: this.config.systemPromptMode === "claude_code"
+        ? { type: "preset", preset: "claude_code", append: req?.systemPrompt ?? "", snapshot: false }
+        : { type: "custom", prompt: req?.systemPrompt ?? "", snapshot: false },
       settings: {
         autoCompactEnabled: false,
         idleCompaction: false,
@@ -742,6 +765,7 @@ export class ClaudeCodeRuntime {
       model: req?.model,
       ...(effortUsed ? { effort: effortUsed } : {}),
       ...(req?.outputSchema ? { outputFormat: { type: "json_schema", schema: normalizeOutputSchema(req.outputSchema) } } : {}),
+      ...(modelInfo?.metadata?.supportsAdaptiveThinking === true ? { thinking: { type: "adaptive", display: "summarized" } } : {}),
       includePartialMessages: true,
       verbatimPrompts: true,
       persistSession: Boolean(req?.handoff),

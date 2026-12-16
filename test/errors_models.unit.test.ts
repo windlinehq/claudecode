@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { Options, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { toInferenceError, errorForSdkFailure, isResumeFailure, ClaudeCodeError } from "../src/errors.js";
 import { fetchModels, mapModels, type QueryFactory } from "../src/models.js";
+import { normalizeOutputSchema, validateRequest } from "../src/validation.js";
 
 const sdkModels = [{ value: "claude-sonnet-5", displayName: "Claude Sonnet", supportedEffortLevels: ["low", "high"] }];
 
@@ -12,6 +13,8 @@ describe("Claude Code model catalog and errors", () => {
     expect(models[0]?.efforts).toEqual(["low", "high"]);
     expect(models[1]?.contextWindow).toBe(1_000_000);
     expect(models.every((model) => model.provider === "windline-claudecode" && model.supportsStreaming)).toBe(true);
+    const adaptive = mapModels([{ value: "claude-opus-5", displayName: "Claude Opus", supportsAdaptiveThinking: true }] as never);
+    expect(adaptive[0]?.metadata?.supportsAdaptiveThinking).toBe(true);
   });
 
   it("uses a closed, sanitized error mapping", () => {
@@ -22,6 +25,19 @@ describe("Claude Code model catalog and errors", () => {
     expect(toInferenceError(new Error("private stderr text")).message).not.toContain("private stderr text");
     expect(isResumeFailure(new Error("Could not resume session file"))).toBe(true);
     expect(isResumeFailure(new Error("No conversation found with session ID 123"))).toBe(true);
+    expect(isResumeFailure({
+      type: "result", subtype: "success", is_error: true, result: "No conversation found with session ID 123",
+    })).toBe(true);
+    expect(isResumeFailure({
+      type: "result", subtype: "success", is_error: false, result: "No conversation found with session ID 123",
+    })).toBe(false);
+    expect(isResumeFailure({
+      type: "result", subtype: "error_during_execution", startup_failure_reason: "resume_target_not_found", errors: [],
+    })).toBe(true);
+    expect(isResumeFailure({
+      type: "result", subtype: "error_during_execution", status: 403, errors: ["Session not found"],
+    })).toBe(false);
+    expect(isResumeFailure(new Error("Invalid JSONL session transcript: malformed parentUuid chain"))).toBe(true);
     expect(isResumeFailure(new ClaudeCodeError("provider_error", "Resume failed after output.", false, "resume_fallback_unsafe"))).toBe(false);
     expect(toInferenceError(Object.assign(new Error("The input history cannot fit."), {
       name: "InferenceError",
@@ -30,6 +46,7 @@ describe("Claude Code model catalog and errors", () => {
     }))).toMatchObject({ code: "context_overflow", retryable: false });
     expect(errorForSdkFailure({ code: "authentication_failed", status: 401 }).code).toBe("auth");
     expect(errorForSdkFailure({ code: "authentication_failed", status: 401, message: "permission denied" }).code).toBe("auth");
+    expect(errorForSdkFailure({ code: "authentication_failed", status: 403 }).code).toBe("permission_denied");
     expect(errorForSdkFailure({ code: "rate_limit", status: 429 }).code).toBe("rate_limit");
     expect(errorForSdkFailure({ code: "server_error", status: 500 }).retryable).toBe(true);
     expect(errorForSdkFailure({
@@ -38,6 +55,82 @@ describe("Claude Code model catalog and errors", () => {
       message: "API Error: 403 upstream error (permission_denied): Your request was blocked by our content policy.",
     }).code).toBe("permission_denied");
     expect(errorForSdkFailure({ code: "invalid_request", message: "prompt is too long" }).code).toBe("context_overflow");
+    expect(errorForSdkFailure({ code: "invalid_request", message: "prompt too long" }).code).toBe("context_overflow");
+    expect(errorForSdkFailure({ terminalReason: "prompt_too_long" }).code).toBe("context_overflow");
+    expect(errorForSdkFailure({ terminalReason: "image_error" }).code).toBe("invalid_request");
+    for (const terminalReason of ["blocking_limit", "five_hour_line_reached", "rapid_refill_breaker"]) {
+      expect(errorForSdkFailure({ terminalReason })).toMatchObject({ code: "rate_limit", retryable: true });
+    }
+    for (const code of ["permission_error", "access_denied", "forbidden"]) {
+      expect(errorForSdkFailure({ code, status: 403 }).code).toBe("permission_denied");
+    }
+    expect(errorForSdkFailure({ startupFailureReason: "gateway_signin_required" }).code).toBe("auth");
+    expect(errorForSdkFailure({ startupFailureReason: "provider_not_allowed" }).code).toBe("permission_denied");
+    expect(errorForSdkFailure({ startupFailureReason: "proxy_invalid" }).code).toBe("invalid_request");
+    expect(errorForSdkFailure({ startupFailureReason: "temp_dir_unusable" }).code).toBe("provider_unavailable");
+    expect(errorForSdkFailure({ code: "ENOENT", message: "spawn failed" })).toMatchObject({ code: "provider_unavailable", retryable: true });
+    expect(toInferenceError(Object.assign(new Error("spawn claude ENOENT"), { code: "ENOENT" }))).toMatchObject({
+      code: "provider_unavailable",
+      retryable: true,
+    });
+    expect(toInferenceError(Object.assign(new Error("forbidden"), { status: 403 })).code).toBe("permission_denied");
+    expect(toInferenceError(Object.assign(new Error("unauthorized"), { status: 401 })).code).toBe("auth");
+    for (const code of ["permission_error", "access_denied", "forbidden"]) {
+      expect(errorForSdkFailure({ code }).code).toBe("permission_denied");
+    }
+    expect(isResumeFailure({
+      subtype: "success", is_error: true, api_error_status: 403, result: "No conversation found with session ID",
+    })).toBe(false);
+  });
+
+  it("normalizes draft 2020-12 schemas without changing field names or pointer escapes", () => {
+    const normalized = normalizeOutputSchema({
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        "$defs": { type: "string" },
+        "$ref": { type: "string" },
+        item: { $ref: "#/$defs/part~1name" },
+      },
+      $defs: { "part/name": { type: "string" } },
+      dependentRequired: { first: ["second"] },
+      dependencies: { first: ["third"] },
+    });
+
+    expect(normalized.properties).toEqual({
+      "$defs": { type: "string" },
+      "$ref": { type: "string" },
+      item: { $ref: "#/definitions/part~1name" },
+    });
+    expect(normalized.definitions).toEqual({ "part/name": { type: "string" } });
+    expect(normalized.dependencies).toEqual({ first: ["third", "second"] });
+    expect(Object.hasOwn(normalized, "$defs")).toBe(false);
+    expect(() => normalizeOutputSchema({ type: "object", dependentSchemas: { item: true } })).toThrow();
+    expect(() => normalizeOutputSchema({ type: "object", unevaluatedProperties: false })).toThrow();
+  });
+
+  it("accepts a caller-provided system prompt hash without imposing an adapter format", () => {
+    expect(() => validateRequest({
+      model: "claude-haiku-5-5",
+      handoff: {
+        version: 1,
+        sessionId: "session",
+        target: { provider: "windline-claudecode", model: "claude-haiku-5-5" },
+        entries: [{
+          id: "input",
+          seq: 1,
+          role: "user",
+          kind: "message",
+          status: "completed",
+          parts: [{ type: "text", text: "hello" }],
+          hash: "entry-hash",
+          createdAt: 1,
+        }],
+        input: { fromEntryId: "input" },
+        tools: [],
+        systemPromptHash: "arbitrary-sdk-string",
+      },
+    })).not.toThrow();
   });
 
   it("closes model discovery and stops waiting when aborted", async () => {
@@ -63,6 +156,6 @@ describe("Claude Code model catalog and errors", () => {
     outer.abort();
     const models = await pending;
     expect(closed).toBe(true);
-    expect(models.some((model) => model.id === "claude-haiku-5-5")).toBe(true);
+    expect(models).toEqual([]);
   });
 });

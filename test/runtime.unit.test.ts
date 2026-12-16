@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Query, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -13,7 +13,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
-function fakeMessages(): SDKMessage[] {
+function fakeMessages(resultText = "hello", streamedText = ["hello"], unexpectedNativeTool?: string): SDKMessage[] {
   return [
     { type: "system", subtype: "init", session_id: "native-session" } as unknown as SDKMessage,
     {
@@ -21,16 +21,26 @@ function fakeMessages(): SDKMessage[] {
       parent_tool_use_id: null,
       message: { role: "assistant", content: [], usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 3 } },
     } as unknown as SDKMessage,
-    {
+    ...streamedText.map((text) => ({
       type: "stream_event",
       parent_tool_use_id: null,
-      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } },
-    } as unknown as SDKMessage,
+      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    } as unknown as SDKMessage)),
+    ...(unexpectedNativeTool ? [{
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        role: "assistant",
+        id: "message-native-tool",
+        content: [{ type: "tool_use", id: "tool-use-unexpected", name: unexpectedNativeTool, input: {} }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+      },
+    } as unknown as SDKMessage] : []),
     {
       type: "result",
       subtype: "success",
       is_error: false,
-      result: "hello",
+      result: resultText,
       session_id: "native-session",
       stop_reason: "end_turn",
       usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 3 },
@@ -39,12 +49,19 @@ function fakeMessages(): SDKMessage[] {
   ];
 }
 
-function fakeQueryFactory(capture: Array<Record<string, unknown>>, closeCounts: number[]): QueryFactory {
+function fakeQueryFactory(
+  capture: Array<Record<string, unknown>>,
+  closeCounts: number[],
+  modelCatalog: readonly Record<string, unknown>[] = [{ value: "claude-haiku-5-5", displayName: "Claude Haiku 5.5", supportedEffortLevels: ["low", "high"] }],
+  resultText = "hello",
+  streamedText = ["hello"],
+  unexpectedNativeTool?: string,
+): QueryFactory {
   return ({ prompt, options }) => {
     capture.push(options as unknown as Record<string, unknown>);
     const queryIndex = closeCounts.length;
     closeCounts.push(0);
-    const items = options.model ? fakeMessages() : [];
+    const items = options.model ? fakeMessages(resultText, streamedText, unexpectedNativeTool) : [];
     let index = 0;
     let closed = false;
     return {
@@ -56,14 +73,21 @@ function fakeQueryFactory(capture: Array<Record<string, unknown>>, closeCounts: 
       async throw(error: unknown) { throw error; },
       [Symbol.asyncIterator]() { return this; },
       async supportedModels() {
-        return [{ value: "claude-haiku-5-5", displayName: "Claude Haiku 5.5", supportedEffortLevels: ["low", "high"] }];
+        return modelCatalog as never;
       },
       close() { closed = true; closeCounts[queryIndex] = closeCounts[queryIndex]! + 1; void prompt; void closed; },
     } as unknown as Query;
   };
 }
 
-function fakeContext(dataDir: string, config: Record<string, unknown>, captures: Array<Record<string, unknown>>, deniedPermission?: string): PluginContext {
+function fakeContext(
+  dataDir: string,
+  config: Record<string, unknown>,
+  captures: Array<Record<string, unknown>>,
+  deniedPermission?: string,
+  editRunStart?: (data: Record<string, unknown>) => Record<string, unknown>,
+  cancelRunStart = false,
+): PluginContext {
   return {
     name: "windline-claudecode",
     dataDir,
@@ -73,21 +97,32 @@ function fakeContext(dataDir: string, config: Record<string, unknown>, captures:
     permissions: { check: ({ permission }: { permission: string }) => ({ allowed: permission !== deniedPermission }) },
     tokens: { verifyDelegation: () => undefined },
     emit: async (_scope: string, _event: string, data: unknown, run?: (envelope: { data: unknown }) => unknown) => {
-      captures.push(data as Record<string, unknown>);
-      const result = await run?.({ data });
+      if (_event === "RunStart" && cancelRunStart) return { cancelled: true, cancels: ["check"], errors: [], result: undefined };
+      const envelopeData = _event === "RunStart" && editRunStart ? editRunStart(data as Record<string, unknown>) : data;
+      captures.push(envelopeData as Record<string, unknown>);
+      const result = await run?.({ data: envelopeData });
       return { cancelled: false, cancels: [], errors: [], result };
     },
   } as unknown as PluginContext;
 }
 
-async function makeRuntime(config: Record<string, unknown> = {}, deniedPermission?: string) {
+async function makeRuntime(
+  config: Record<string, unknown> = {},
+  deniedPermission?: string,
+  modelCatalog?: readonly Record<string, unknown>[],
+  resultText = "hello",
+  streamedText = ["hello"],
+  editRunStart?: (data: Record<string, unknown>) => Record<string, unknown>,
+  unexpectedNativeTool?: string,
+  cancelRunStart = false,
+) {
   const dataDir = await mkdtemp(join(tmpdir(), "windline-claudecode-runtime-"));
   roots.push(dataDir);
   const queries: Array<Record<string, unknown>> = [];
   const closeCounts: number[] = [];
   const starts: Array<Record<string, unknown>> = [];
-  const runtime = new ClaudeCodeRuntime(fakeQueryFactory(queries, closeCounts));
-  await runtime.open(fakeContext(dataDir, config, starts, deniedPermission));
+  const runtime = new ClaudeCodeRuntime(fakeQueryFactory(queries, closeCounts, modelCatalog, resultText, streamedText, unexpectedNativeTool));
+  await runtime.open(fakeContext(dataDir, config, starts, deniedPermission, editRunStart, cancelRunStart));
   return { dataDir, runtime, queries, closeCounts, starts };
 }
 
@@ -136,6 +171,8 @@ describe("Claude Code inference runtime", () => {
     expect(runOptions.allowedTools).toEqual(["mcp__windline__echo", "Read"]);
     expect(runOptions.persistSession).toBe(false);
     expect(runOptions.outputFormat).toMatchObject({ type: "json_schema" });
+    expect(runOptions.systemPrompt).toEqual({ type: "custom", prompt: "", snapshot: false });
+    expect(runOptions.thinking).toBeUndefined();
     const env = runOptions.env as Record<string, string>;
     expect(env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:43121");
     expect(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe("77");
@@ -147,6 +184,312 @@ describe("Claude Code inference runtime", () => {
     expect(closeCounts).toEqual([1, 1]);
     await runtime.close();
     expect(closeCounts).toEqual([1, 1]);
+  });
+
+  it("keeps streamed steps, rounds effort upward, and gates adaptive summarized thinking on model support", async () => {
+    const catalog = [{
+      value: "claude-haiku-5-5",
+      displayName: "Claude Haiku 5.5",
+      supportedEffortLevels: ["low", "high"],
+      supportsAdaptiveThinking: true,
+    }];
+    const { runtime, queries } = await makeRuntime(
+      { baseUrl: "http://localhost:43121", systemPromptMode: "custom" },
+      undefined,
+      catalog,
+      "SDK's final answer only",
+      ["First step. ", "Second step."],
+    );
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      effort: "medium",
+      systemPrompt: "Caller instruction",
+      messages: [{ id: "message-effort", role: "user", parts: [{ type: "text", text: "continue" }] }],
+    });
+
+    expect(result).toMatchObject({ reason: "stop", text: "First step. Second step.", effortUsed: "high" });
+    expect(queries[1]?.effort).toBe("high");
+    expect(queries[1]?.thinking).toEqual({ type: "adaptive", display: "summarized" });
+    expect(queries[1]?.systemPrompt).toEqual({ type: "custom", prompt: "Caller instruction", snapshot: false });
+    await runtime.close();
+  });
+
+  it("uses the documented Claude Code system prompt preset when configured", async () => {
+    const { runtime, queries } = await makeRuntime({ baseUrl: "http://localhost:43121", systemPromptMode: "claude_code" });
+    await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      systemPrompt: "Additional caller instruction",
+      messages: [{ id: "message-preset", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    });
+
+    expect(queries[1]?.systemPrompt).toEqual({
+      type: "preset",
+      preset: "claude_code",
+      append: "Additional caller instruction",
+      snapshot: false,
+    });
+    await runtime.close();
+  });
+
+  it("reports unexpected upstream native tool calls instead of hiding them", async () => {
+    const { runtime, queries } = await makeRuntime(
+      { baseUrl: "http://localhost:43121" },
+      undefined,
+      undefined,
+      "hello",
+      ["hello"],
+      undefined,
+      "UnexpectedTool",
+    );
+    const events: Array<Record<string, unknown>> = [];
+    await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      messages: [{ id: "message-unexpected-tool", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }, { onEvent: (event) => events.push(event as unknown as Record<string, unknown>) });
+
+    expect(queries[1]?.tools).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({ type: "tool_call_start", name: "UnexpectedTool", mediation: "native" }));
+    await runtime.close();
+  });
+
+  it("rejects malformed requests and missing workspaces before RunStart or a query", async () => {
+    const { dataDir, runtime, queries, starts } = await makeRuntime({ baseUrl: "http://localhost:43121" });
+    const baseEntry = {
+      id: "input",
+      seq: 1,
+      role: "user",
+      kind: "message",
+      status: "completed",
+      parts: [{ type: "text", text: "hello" }],
+      hash: "fixture-hash",
+      createdAt: 1,
+    };
+    const baseHandoff = {
+      version: 1,
+      sessionId: "session-1",
+      target: { provider: "windline-claudecode", model: "claude-haiku-5-5" },
+      entries: [baseEntry],
+      input: { fromEntryId: "input" },
+      tools: [],
+      systemPromptHash: "caller-defined-hash",
+    };
+    const invalidHandoffs = [
+      { ...baseHandoff, input: { fromEntryId: "missing" } },
+      { ...baseHandoff, entries: [baseEntry, { ...baseEntry, seq: 2 }] },
+      { ...baseHandoff, entries: [baseEntry, { ...baseEntry, id: "next", seq: 1 }], input: { fromEntryId: "next" } },
+      { ...baseHandoff, entries: [{ ...baseEntry, role: "unknown" }] },
+      {
+        ...baseHandoff,
+        entries: [{ ...baseEntry, parts: [{ type: "attachment_ref", attachmentId: "blob", kind: "image", mimeType: "image/png", sizeBytes: 4 }] }],
+      },
+    ];
+    for (const handoff of invalidHandoffs) {
+      const result = await runtime.scope().run({ caller: "unit-test" }, { model: "claude-haiku-5-5", handoff } as never);
+      expect(result.error?.code).toBe("invalid_request");
+    }
+    const missingWorkspace = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      workspaceDir: join(dataDir, "missing-workspace"),
+      messages: [{ id: "message-workspace", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    });
+
+    expect(missingWorkspace.error?.code).toBe("invalid_request");
+    expect(starts).toHaveLength(0);
+    expect(queries).toHaveLength(0);
+    await runtime.close();
+  });
+
+  it("falls back once when an existing native resume target is missing before any turn work", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "windline-claudecode-resume-fallback-"));
+    roots.push(dataDir);
+    const starts: Array<Record<string, unknown>> = [];
+    let runCount = 0;
+    const factory: QueryFactory = ({ options }) => {
+      const items: SDKMessage[] = !options.model
+        ? []
+        : runCount++ === 0
+          ? [{
+              type: "result",
+              subtype: "success",
+              is_error: true,
+              startup_failure_reason: "resume_target_not_found",
+              result: "No conversation found with session ID",
+              usage: { input_tokens: 0, output_tokens: 0 },
+            } as unknown as SDKMessage]
+          : fakeMessages();
+      let index = 0;
+      return {
+        async next() {
+          const value = items[index++];
+          return value ? { done: false, value } : { done: true, value: undefined };
+        },
+        async return() { return { done: true, value: undefined }; },
+        async throw(error: unknown) { throw error; },
+        [Symbol.asyncIterator]() { return this; },
+        async supportedModels() {
+          return [{ value: "claude-haiku-5-5", displayName: "Claude Haiku 5.5" }];
+        },
+        close() {},
+      } as unknown as Query;
+    };
+    const runtime = new ClaudeCodeRuntime(factory);
+    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts));
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      handoff: {
+        version: 1,
+        sessionId: "resume-session",
+        target: { provider: "windline-claudecode", model: "claude-haiku-5-5" },
+        entries: [
+          { id: "prior", seq: 1, role: "assistant", kind: "message", status: "completed", parts: [{ type: "text", text: "prior context" }], hash: "prior-hash", createdAt: 1 },
+          { id: "input", seq: 2, role: "user", kind: "message", status: "completed", parts: [{ type: "text", text: "new turn" }], hash: "input-hash", createdAt: 2 },
+        ],
+        input: { fromEntryId: "input" },
+        tools: [],
+      },
+    });
+
+    expect(result).toMatchObject({ reason: "stop", text: "hello" });
+    expect(runCount).toBe(2);
+    await runtime.close();
+  });
+
+  it("passes the selected model context window into session history budgeting", async () => {
+    const { runtime, queries } = await makeRuntime({ baseUrl: "http://localhost:43121" });
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      handoff: {
+        version: 1,
+        sessionId: "large-context-session",
+        target: { provider: "windline-claudecode", model: "claude-haiku-5-5" },
+        entries: [
+          { id: "prior", seq: 1, role: "assistant", kind: "message", status: "completed", parts: [{ type: "text", text: "prior context" }], hash: "prior-hash", createdAt: 1 },
+          { id: "input", seq: 2, role: "user", kind: "message", status: "completed", parts: [{ type: "text", text: "new turn" }], hash: "input-hash", createdAt: 2 },
+        ],
+        input: { fromEntryId: "input" },
+        tools: [],
+        estimates: { inputTokens: 150_000 },
+      },
+    });
+
+    expect(result.reason).toBe("stop");
+    expect(queries).toHaveLength(2);
+    await runtime.close();
+  });
+
+  it("does not retry a confirmed resume failure after text has streamed", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "windline-claudecode-unsafe-resume-"));
+    roots.push(dataDir);
+    const starts: Array<Record<string, unknown>> = [];
+    let runCount = 0;
+    const factory: QueryFactory = ({ options }) => {
+      const items: SDKMessage[] = !options.model
+        ? []
+        : runCount++ === 0
+          ? [
+              {
+                type: "stream_event",
+                parent_tool_use_id: null,
+                event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } },
+              } as unknown as SDKMessage,
+              {
+                type: "result",
+                subtype: "success",
+                is_error: true,
+                startup_failure_reason: "resume_target_not_found",
+                result: "No conversation found with session ID",
+                usage: { input_tokens: 0, output_tokens: 0 },
+              } as unknown as SDKMessage,
+            ]
+          : fakeMessages();
+      let index = 0;
+      return {
+        async next() {
+          const value = items[index++];
+          return value ? { done: false, value } : { done: true, value: undefined };
+        },
+        async return() { return { done: true, value: undefined }; },
+        async throw(error: unknown) { throw error; },
+        [Symbol.asyncIterator]() { return this; },
+        async supportedModels() {
+          return [{ value: "claude-haiku-5-5", displayName: "Claude Haiku 5.5" }];
+        },
+        close() {},
+      } as unknown as Query;
+    };
+    const runtime = new ClaudeCodeRuntime(factory);
+    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts));
+    const events: Array<Record<string, unknown>> = [];
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      handoff: {
+        version: 1,
+        sessionId: "unsafe-resume-session",
+        target: { provider: "windline-claudecode", model: "claude-haiku-5-5" },
+        entries: [
+          { id: "prior", seq: 1, role: "assistant", kind: "message", status: "completed", parts: [{ type: "text", text: "prior context" }], hash: "prior-hash", createdAt: 1 },
+          { id: "input", seq: 2, role: "user", kind: "message", status: "completed", parts: [{ type: "text", text: "new turn" }], hash: "input-hash", createdAt: 2 },
+        ],
+        input: { fromEntryId: "input" },
+        tools: [],
+      },
+    }, { onEvent: (event) => events.push(event as unknown as Record<string, unknown>) });
+
+    expect(result.error).toMatchObject({ code: "provider_error", retryable: false });
+    expect(runCount).toBe(1);
+    expect(events.filter((event) => event.type === "text_delta")).toHaveLength(1);
+    await runtime.close();
+  });
+
+  it("settles an in-flight run once on shutdown and removes only its own scratch directory", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "windline-claudecode-shutdown-"));
+    roots.push(dataDir);
+    const starts: Array<Record<string, unknown>> = [];
+    const scratchRoot = join(dataDir, "scratch");
+    const siblingScratch = join(scratchRoot, "other-runtime-live-data");
+    await mkdir(siblingScratch, { recursive: true });
+    let runQueryStarted!: () => void;
+    const started = new Promise<void>((resolveStarted) => { runQueryStarted = resolveStarted; });
+    const factory: QueryFactory = ({ options }) => {
+      let closing = false;
+      let finishNext: ((value: IteratorResult<SDKMessage>) => void) | undefined;
+      return {
+        next() {
+          if (!options.model || closing) return Promise.resolve({ done: true, value: undefined });
+          runQueryStarted();
+          return new Promise<IteratorResult<SDKMessage>>((resolveNext) => {
+            finishNext = resolveNext;
+            if (closing) resolveNext({ done: true, value: undefined });
+          });
+        },
+        async return() { return { done: true, value: undefined }; },
+        async throw(error: unknown) { throw error; },
+        [Symbol.asyncIterator]() { return this; },
+        async supportedModels() {
+          return [{ value: "claude-haiku-5-5", displayName: "Claude Haiku 5.5" }];
+        },
+        close() {
+          closing = true;
+          finishNext?.({ done: true, value: undefined });
+        },
+      } as unknown as Query;
+    };
+    const runtime = new ClaudeCodeRuntime(factory);
+    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts));
+    const ownedScratch = (await readdir(scratchRoot)).find((name) => name.startsWith("runtime-"));
+    const events: Array<Record<string, unknown>> = [];
+    const running = runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      messages: [{ id: "message-shutdown", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }, { onEvent: (event) => events.push(event as unknown as Record<string, unknown>) });
+    await started;
+    await runtime.close();
+    const result = await running;
+
+    expect(result.reason).toBe("cancelled");
+    expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
+    expect(new Set(await readdir(scratchRoot))).toEqual(new Set(["home", "other-runtime-live-data"]));
+    expect(ownedScratch).toBeDefined();
   });
 
   it("requires the separate native-tools permission before querying Claude", async () => {
@@ -161,6 +504,53 @@ describe("Claude Code inference runtime", () => {
     expect(result.error?.code).toBe("permission_denied");
     expect(queries).toHaveLength(0);
     expect(starts).toHaveLength(0);
+    await runtime.close();
+  });
+
+  it("revalidates editable RunStart fields before starting Claude", async () => {
+    const { runtime, queries, starts } = await makeRuntime(
+      { baseUrl: "http://localhost:43121" },
+      undefined,
+      undefined,
+      "hello",
+      ["hello"],
+      (data) => ({ ...data, effort: "unsupported" }),
+    );
+    const events: Array<Record<string, unknown>> = [];
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      effort: "high",
+      messages: [{ id: "message-edited", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }, { onEvent: (event) => events.push(event as unknown as Record<string, unknown>) });
+
+    expect(result.error?.code).toBe("invalid_request");
+    expect(starts).toHaveLength(1);
+    expect(queries).toHaveLength(0);
+    expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
+    await runtime.close();
+  });
+
+  it("finishes once when a RunStart check hook cancels the inference", async () => {
+    const { runtime, queries, starts } = await makeRuntime(
+      { baseUrl: "http://localhost:43121" },
+      undefined,
+      undefined,
+      "hello",
+      ["hello"],
+      undefined,
+      undefined,
+      true,
+    );
+    const events: Array<Record<string, unknown>> = [];
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      messages: [{ id: "message-check", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }, { onEvent: (event) => events.push(event as unknown as Record<string, unknown>) });
+
+    expect(result.error?.code).toBe("permission_denied");
+    expect(starts).toHaveLength(0);
+    expect(queries).toHaveLength(0);
+    expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
     await runtime.close();
   });
 
