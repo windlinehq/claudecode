@@ -13,6 +13,7 @@ export type ClaudeCodeConfig = {
   apiKeySecret?: string;
   apiKey?: string;
   baseUrl?: string;
+  systemPromptMode?: "custom" | "claude_code";
   nativeTools?: string[];
   handoffTokenCap?: number;
   sessionCacheTtlDays?: number;
@@ -31,6 +32,8 @@ export type AuthResolution = {
 export type AuthCommand = "login" | "logout";
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const AUTH_STATUS_TIMEOUT_MS = 15_000;
+const AUTH_STATUS_KILL_GRACE_MS = 1_000;
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -213,7 +216,93 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   await chmod(path, 0o700);
 }
 
-export async function authStatus(context: PluginContext, config: ClaudeCodeConfig): Promise<Record<string, unknown>> {
+async function readAuthStatus(
+  executable: string,
+  cwd: string,
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<Record<string, unknown>> {
+  return await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const child = spawn(executable, ["auth", "status"], { cwd, env, stdio: ["ignore", "pipe", "ignore"] });
+    let stdout = "";
+    let tooLarge = false;
+    let closed = false;
+    let settled = false;
+    let terminationStarted = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timeout) clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+    };
+    const fail = (error: ClaudeCodeError) => {
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      reject(error);
+    };
+    const terminate = () => {
+      if (closed || terminationStarted) return;
+      terminationStarted = true;
+      try { child.kill("SIGTERM"); } catch { /* The child may already have exited. */ }
+      killTimer = setTimeout(() => {
+        if (!closed) {
+          try { child.kill("SIGKILL"); } catch { /* The child may already have exited. */ }
+        }
+      }, AUTH_STATUS_KILL_GRACE_MS);
+    };
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (tooLarge) return;
+      stdout += chunk.toString();
+      if (stdout.length > 64_000) {
+        tooLarge = true;
+        stdout = "";
+        terminate();
+      }
+    });
+    child.once("error", () => {
+      cleanup();
+      fail(new ClaudeCodeError("provider_unavailable", "Could not start the Claude authentication status command."));
+    });
+    child.once("close", (code) => {
+      closed = true;
+      cleanup();
+      if (settled) return;
+      if (tooLarge) {
+        fail(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
+        return;
+      }
+      let parsed: unknown;
+      try { parsed = JSON.parse(stdout); }
+      catch {
+        fail(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        fail(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
+        return;
+      }
+      if (code !== 0 && code !== 1) {
+        fail(new ClaudeCodeError("provider_error", "Claude authentication status command failed."));
+        return;
+      }
+      settled = true;
+      resolve(parsed as Record<string, unknown>);
+    });
+    timeout = setTimeout(() => {
+      fail(new ClaudeCodeError("provider_error", "Claude authentication status command timed out."));
+      terminate();
+    }, timeoutMs);
+  });
+}
+
+export async function authStatus(
+  context: PluginContext,
+  config: ClaudeCodeConfig,
+  statusTimeoutMs = AUTH_STATUS_TIMEOUT_MS,
+): Promise<Record<string, unknown>> {
   const baseUrl = validateBaseUrl(config.baseUrl);
   const explicitAuth = sourceCount(config) > 0;
   if (explicitAuth) {
@@ -243,40 +332,7 @@ export async function authStatus(context: PluginContext, config: ClaudeCodeConfi
   await ensurePrivateDirectory(scratchDir);
   const env = minimalEnvironment(auth.configDir, scratchDir, auth.environment);
   const executable = config.claudePath || "claude";
-  const status = await new Promise<Record<string, unknown>>((resolve, reject) => {
-    const child = spawn(executable, ["auth", "status"], { cwd: context.dataDir, env, stdio: ["ignore", "pipe", "ignore"] });
-    let stdout = "";
-    let tooLarge = false;
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdout += chunk.toString();
-      if (stdout.length > 64_000) {
-        tooLarge = true;
-        child.kill("SIGTERM");
-      }
-    });
-    child.once("error", () => reject(new ClaudeCodeError("provider_unavailable", "Could not start the Claude authentication status command.")));
-    child.once("close", (code) => {
-      if (tooLarge) {
-        reject(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
-        return;
-      }
-      let parsed: unknown;
-      try { parsed = JSON.parse(stdout); }
-      catch {
-        reject(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
-        return;
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        reject(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
-        return;
-      }
-      if (code !== 0 && code !== 1) {
-        reject(new ClaudeCodeError("provider_error", "Claude authentication status command failed."));
-        return;
-      }
-      resolve(parsed as Record<string, unknown>);
-    });
-  });
+  const status = await readAuthStatus(executable, context.dataDir, env, statusTimeoutMs);
   const configDirectory = typeof status.configDirectory === "string" ? status.configDirectory : undefined;
   const expectedDirectory = resolvePath(auth.configDir);
   const reportsExpectedDirectory = !configDirectory || resolvePath(configDirectory) === expectedDirectory;
@@ -296,7 +352,7 @@ export async function runAuthCommand(context: PluginContext, config: ClaudeCodeC
   if (sourceCount(config) > 0) {
     throw new ClaudeCodeError("permission_denied", "Interactive Claude login and logout are disabled while explicit credentials are configured.");
   }
-  const auth = await resolveAuth(context, { ...config, oauthTokenEnv: undefined, apiKeyEnv: undefined, apiKeySecret: undefined, apiKey: undefined });
+  const auth = await resolveAuth(context, config);
   await ensurePrivateDirectory(auth.configDir);
   const scratchDir = join(context.dataDir, "scratch", "tmp");
   await ensurePrivateDirectory(scratchDir);

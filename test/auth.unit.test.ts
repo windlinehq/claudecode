@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,6 +159,25 @@ describe("Claude Code auth isolation", () => {
       authMethod: "none",
       loginExpiresAt: null,
     });
+  });
+
+  it("times out and terminates a hung isolated auth status process", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "windline-claude-status-timeout-"));
+    roots.push(dataDir);
+    const cliPath = join(dataDir, "fake-claude");
+    const pidPath = join(dataDir, "status.pid");
+    await writeFile(cliPath, `#!/bin/sh\necho $$ > '${pidPath}'\nexec sleep 60\n`);
+    await chmod(cliPath, 0o700);
+
+    await expect(authStatus(context(dataDir), { claudePath: cliPath }, 100)).rejects.toThrow("status command timed out");
+    const childPid = Number(await readFile(pidPath, "utf8"));
+    let childStillRunning = true;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { process.kill(childPid, 0); }
+      catch { childStillRunning = false; break; }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(childStillRunning).toBe(false);
   });
 
   it("does not mutate an isolated account while explicit credentials are configured", async () => {
