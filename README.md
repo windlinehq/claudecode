@@ -27,13 +27,15 @@ Configure an API key environment variable or a subscription token environment va
 
 ```toml
 [windline-claudecode]
-claudePath = "claude"
+claudePath = "claude" # Optional override; the SDK includes a bundled CLI binary.
 apiKeyEnv = "ANTHROPIC_API_KEY"
 # For OAuth token auth, use this instead of apiKeyEnv:
 # oauthTokenEnv = "CLAUDE_CODE_OAUTH_TOKEN"
 ```
 
 For a compatible Anthropic gateway, set `baseUrl` in the same table. The API key and OAuth token values belong in the named environment variables, not in `config.toml`. When using OAuth, the interactive `login` command also stores credentials under the isolated Claude config directory rather than the host Claude Code home.
+
+The `login` and `logout` commands start `claude auth` through `claudePath` (or `claude` on `PATH`) and need an installed Claude Code CLI. Inference can use the SDK's bundled binary when `claudePath` is omitted.
 
 Check Core's plugin loading and the available models:
 
@@ -107,7 +109,7 @@ bun test
 bun run typecheck
 ```
 
-The integration tests use the installed Claude Code command and the real Agent SDK with a local mock Anthropic API. They verify model listing, the Windline MCP tool bridge, native tool disabling, handoff history import, native session resume, and Agent CLI send/resume across separate Core processes. They make no paid API calls and do not use an account credential.
+The integration tests use the installed Claude Code command and the real Agent SDK with a local mock Anthropic API. They verify model listing, the Windline MCP tool bridge, native tool disabling, handoff history import, native session resume, and Agent CLI send/resume across separate Core processes. The tests that need the installed command skip when it is unavailable. They make no paid API calls and do not use an account credential.
 
 ## Optional live Haiku smoke test
 

@@ -26,8 +26,12 @@ function printHelp(command?: CliCommand): void {
 }
 
 function errorText(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error && error.message) return cleanTerminalText(error.message);
   return "Claude Code command failed.";
+}
+
+function cleanTerminalText(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
 }
 
 function jsonText(value: unknown): string {
@@ -52,7 +56,7 @@ function printStatus(status: unknown, json: boolean): void {
     }
     if (typeof fields.configured === "boolean") {
       if (fields.configured) {
-        const source = typeof fields.source === "string" ? ` (${fields.source})` : "";
+        const source = typeof fields.source === "string" ? ` (${cleanTerminalText(fields.source)})` : "";
         console.log(`Claude Code authentication is configured${source}.`);
       } else if (fields.isolatedLogin === true) {
         console.log("Signed in to the isolated Claude Code home.");
@@ -74,7 +78,7 @@ function printModels(models: readonly ModelInfo[], json: boolean): void {
     console.log("No models returned.");
     return;
   }
-  for (const model of models) console.log(`${model.id}\t${model.label}`);
+  for (const model of models) console.log(`${cleanTerminalText(model.id)}\t${cleanTerminalText(model.label)}`);
 }
 
 function parseJsonFlag(args: readonly string[]): boolean {

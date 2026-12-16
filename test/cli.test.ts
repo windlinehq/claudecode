@@ -6,7 +6,7 @@ const context = { name: "windline-claudecode" } as PluginContext;
 const model: ModelInfo = {
   provider: "windline-claudecode",
   id: "claude-haiku-5-5",
-  label: "Claude Haiku 5.5",
+  label: "Claude\nHaiku 5.5",
   supportsTools: true,
   supportsStreaming: true,
 };

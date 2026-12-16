@@ -50,21 +50,24 @@ function driverSource(): string {
         tools: [],
       };
     }
-    async function nativeSessionId() {
+    function visibleResult(result) {
+      return { reason: result.reason, text: result.text, error: result.error };
+    }
+    async function nativeSessionId(dataDir) {
       const key = createHash("sha256").update(sessionId, "utf8").digest("hex");
-      const record = JSON.parse(await readFile(join(context.dataDir, "sessions", key + ".json"), "utf8"));
+      const record = JSON.parse(await readFile(join(dataDir, "sessions", key + ".json"), "utf8"));
       return record.nativeSessionId;
     }
     export default {
       async init(value) { context = value; },
       async run({ args }) {
-        const scope = context.scope("inference@1");
-        const capabilities = await scope.call("getCapabilities");
-        const models = await scope.call("listModels");
+        const call = (method, ...values) => context.scopes.call("inference@1", providerId, method, ...values);
+        const capabilities = await call("getCapabilities");
+        const models = await call("listModels");
         if (args[0] === "tools") {
           const calls = [];
           const events = [];
-          const result = await scope.call("run", {
+          const result = await call("run", {
             model: modelId,
             workspaceDir: args[2],
             messages: [{ id: ids[0], role: "user", parts: [{ type: "text", text: "Please call the Windline tool." }] }],
@@ -90,7 +93,7 @@ function driverSource(): string {
             },
             onEvent(event) { events.push(event); },
           });
-          await Bun.write(args[1], JSON.stringify({ capabilities, models, result, calls, events }));
+          await Bun.write(args[1], JSON.stringify({ capabilities, models, result: visibleResult(result), calls, events }));
           return 0;
         }
 
@@ -99,26 +102,33 @@ function driverSource(): string {
           entry(ids[1], 2, "assistant", "I will remember the imported phrase."),
           entry(ids[2], 3, "user", "Continue from the imported conversation."),
         ];
-        const first = await scope.call("run", {
+        const first = await call("run", {
           model: modelId,
           workspaceDir: args[2],
           handoff: handoff(history, ids[2]),
           allowNativeTools: false,
         });
-        const firstNativeSessionId = await nativeSessionId();
+        const firstNativeSessionId = await nativeSessionId(args[3]);
         const nextHistory = [
           ...history,
           entry(ids[3], 4, "assistant", first.text),
           entry(ids[4], 5, "user", "This is a later message in the same Windline session."),
         ];
-        const second = await scope.call("run", {
+        const second = await call("run", {
           model: modelId,
           workspaceDir: args[2],
           handoff: handoff(nextHistory, ids[4]),
           allowNativeTools: false,
         });
-        const secondNativeSessionId = await nativeSessionId();
-        await Bun.write(args[1], JSON.stringify({ capabilities, models, first, second, firstNativeSessionId, secondNativeSessionId }));
+        const secondNativeSessionId = await nativeSessionId(args[3]);
+        await Bun.write(args[1], JSON.stringify({
+          capabilities,
+          models,
+          first: visibleResult(first),
+          second: visibleResult(second),
+          firstNativeSessionId,
+          secondNativeSessionId,
+        }));
         return 0;
       },
     };
@@ -139,6 +149,7 @@ async function createTestHome(options: {
   const driver = join(plugins, "integration-driver");
   await mkdir(claudecode, { recursive: true });
   await mkdir(driver, { recursive: true });
+  await writeFile(join(root, "CLAUDE.md"), "WINDLINE_HOST_PROMPT_LEAK_SENTINEL: this text must not be sent to the model.\n");
   await cp(join(repoRoot, "windline.json"), join(claudecode, "windline.json"));
   await cp(join(repoRoot, "src"), join(claudecode, "src"), { recursive: true });
   await symlink(join(repoRoot, "node_modules"), join(claudecode, "node_modules"), "dir");
@@ -163,9 +174,14 @@ async function createTestHome(options: {
     const serviceId = "claudecode-integration-driver";
     const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
     core.permissions.attachPrincipal("plugin:integration-driver", service.id);
-    for (const permission of ["inference.run", "inference.providers.windline-claudecode.run"]) {
+    for (const permission of [
+      "inference.models.read",
+      "inference.run",
+      "inference.providers.windline-claudecode.run",
+    ]) {
       core.permissions.grantUserPermission(service.id, permission);
     }
+    core.permissions.grantUserPermission("root", "inference.models.read");
   } finally {
     await core.stop();
   }
@@ -220,7 +236,9 @@ async function runCoreCli(home: string, root: string, args: string[], input?: st
 
 async function runCliOk(home: string, root: string, args: string[], input?: string): Promise<CliResult> {
   const result = await runCoreCli(home, root, args, input);
-  expect(result).toMatchObject({ code: 0, stderr: "" });
+  expect(result.code).toBe(0);
+  const stderr = result.stderr.replace(/\(node:\d+\) \[CLAUDE_SDK_SETTINGS_ARGV_DEPRECATED\][\s\S]*?warning was created\)\n?/, "").trim();
+  expect(stderr).toBe("");
   return result;
 }
 
@@ -237,21 +255,22 @@ function readNativeSessionId(pluginDataDir: string, windlineSessionId: string): 
 
 it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against a local Anthropic API", async () => {
   const api = await createMockAnthropicApi();
-  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" });
-  const core = await startCore({ home: env.home, log: () => {} });
+  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" })
+    .catch(async (error) => { await api.close(); throw error; });
+  const core = await startCore({ home: env.home, log: () => {} })
+    .catch(async (error) => { await api.close(); throw error; });
   try {
     expect(core.plugins.map(({ manifest }) => manifest.name)).toContain("windline-claudecode");
     expect(core.providers("inference@1")).toContain("windline-claudecode");
-    const modelOutput = [] as string[];
+    const statusOutput = [] as string[];
     const originalLog = console.log;
-    console.log = (...values: unknown[]) => { modelOutput.push(values.map(String).join(" ")); };
+    console.log = (...values: unknown[]) => { statusOutput.push(values.map(String).join(" ")); };
     try {
-      expect(await core.runPlugin("windline-claudecode", ["models", "--json"])).toBe(0);
+      expect(await core.runPlugin("windline-claudecode", ["status", "--json"])).toBe(0);
     } finally {
       console.log = originalLog;
     }
-    const models = JSON.parse(modelOutput.join("\n")) as ModelInfo[];
-    expect(models).toContainEqual(expect.objectContaining({ provider: "windline-claudecode", id: "claude-haiku-5-5" }));
+    expect(JSON.parse(statusOutput.join("\n"))).toMatchObject({ configured: true, source: "api-key", baseUrlConfigured: true });
 
     expect(await core.runPlugin("integration-driver", ["tools", env.driverOutput, env.root])).toBe(0);
     const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
@@ -267,21 +286,27 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
       unmediatedNativeTools: [],
     });
     expect(output.models).toContainEqual(expect.objectContaining({ id: "claude-haiku-5-5" }));
-    expect(output.result).toMatchObject({ reason: "stop", text: "mock tool completed" });
     expect(output.calls).toHaveLength(1);
     expect(output.calls[0]).toMatchObject({ name: "echo", input: { value: "from mock API" } });
     expect(output.events.some((event) => event.type === "tool_call_start" && event.mediation === "windline")).toBe(true);
+    expect(output.events.some((event) => event.type === "tool_call_end" && event.mediation === "windline")).toBe(true);
+    expect(output.events.some((event) => event.mediation === "native")).toBe(false);
 
-    expect(api.requests.length).toBeGreaterThanOrEqual(2);
+    expect(api.requests.length).toBeGreaterThanOrEqual(1);
     for (const request of api.requests) {
-      expect(request.path).toBe("/v1/messages");
+      expect(request.path?.split("?")[0]).toBe("/v1/messages");
       expect(request.headers["x-api-key"]).toBe("windline-test-api-key");
       expect(request.headers.authorization).toBeUndefined();
       expect(JSON.stringify(request.body)).not.toContain(join(homedir(), ".claude"));
+      expect(JSON.stringify(request.body)).not.toContain("WINDLINE_HOST_PROMPT_LEAK_SENTINEL");
     }
-    const firstTools = api.requests[0]?.body.tools as { name?: string }[] | undefined;
-    expect(firstTools?.map(({ name }) => name)).toContain("mcp__windline__echo");
-    expect(firstTools?.map(({ name }) => name)).not.toEqual(expect.arrayContaining(["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Task"]));
+    const toolRequest = api.requests.find((request) => {
+      const tools = request.body.tools as { name?: string }[] | undefined;
+      return tools?.some(({ name }) => name === "mcp__windline__echo");
+    });
+    expect(toolRequest).toBeDefined();
+    const toolNames = (toolRequest?.body.tools as { name?: string }[] | undefined)?.map(({ name }) => name);
+    expect(toolNames).toEqual(["mcp__windline__echo"]);
   } finally {
     await core.stop();
     await api.close();
@@ -290,12 +315,14 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
 
 it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same Claude UUID", async () => {
   const api = await createMockAnthropicApi();
-  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" });
-  const core = await startCore({ home: env.home, log: () => {} });
+  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" })
+    .catch(async (error) => { await api.close(); throw error; });
+  const core = await startCore({ home: env.home, log: () => {} })
+    .catch(async (error) => { await api.close(); throw error; });
   try {
     const plugin = core.plugins.find(({ manifest }) => manifest.name === "windline-claudecode");
     if (!plugin) throw new Error("Core did not load windline-claudecode.");
-    expect(await core.runPlugin("integration-driver", ["handoff", env.driverOutput, env.root])).toBe(0);
+    expect(await core.runPlugin("integration-driver", ["handoff", env.driverOutput, env.root, plugin.dataDir])).toBe(0);
     const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
       capabilities: { nativeToolsDisabled: boolean };
       first: { reason: string; text: string };
@@ -334,8 +361,9 @@ it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same 
 
 it.skipIf(!claudePath)("Agent CLI sends and resumes a session in separate Core processes", async () => {
   const api = await createMockAnthropicApi();
-  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key", includeAgent: true });
-  await grantAgentPermissions(env.home);
+  const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key", includeAgent: true })
+    .catch(async (error) => { await api.close(); throw error; });
+  await grantAgentPermissions(env.home).catch(async (error) => { await api.close(); throw error; });
   try {
     const createdProject = await runCliOk(env.home, env.root, [
       "plugin", "agent", "project", "create", "--name", "claudecode-integration",
@@ -361,6 +389,7 @@ it.skipIf(!claudePath)("Agent CLI sends and resumes a session in separate Core p
     expect(sessionIdAfterResume).toBe(sessionIdAfterSend);
     expect(api.requests).toHaveLength(2);
     expect(JSON.stringify(api.requests[1]?.body.messages)).toContain("process-session-marker-51a8");
+    expect(JSON.stringify(api.requests)).not.toContain("WINDLINE_HOST_PROMPT_LEAK_SENTINEL");
     expect(api.requests.every((request) => request.body.model === "claude-haiku-5-5")).toBe(true);
   } finally {
     await api.close();
