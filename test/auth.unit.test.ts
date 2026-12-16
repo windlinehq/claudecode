@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,6 +158,28 @@ describe("Claude Code auth isolation", () => {
       isolatedLogin: false,
       authMethod: "none",
       loginExpiresAt: null,
+    });
+  });
+
+  it("matches the canonical isolated config directory when dataDir is a symlink", async () => {
+    const actualDir = await mkdtemp(join(tmpdir(), "windline-claude-status-real-"));
+    roots.push(actualDir);
+    const aliasDir = join(tmpdir(), `windline-claude-status-link-${randomUUID()}`);
+    roots.push(aliasDir);
+    await symlink(actualDir, aliasDir, "dir");
+    const canonicalConfigDir = join(actualDir, "sessions", "claude-home");
+    await mkdir(canonicalConfigDir, { recursive: true });
+    const cliPath = join(actualDir, "fake-claude");
+    const response = JSON.stringify({ loggedIn: true, authMethod: "claude.ai", configDirectory: canonicalConfigDir });
+    await writeFile(cliPath, `#!/bin/sh\nprintf '%s\\n' '${response}'\n`);
+    await chmod(cliPath, 0o700);
+
+    const status = await authStatus(context(aliasDir), { claudePath: cliPath });
+    expect(status).toMatchObject({
+      configured: true,
+      source: "isolated-home",
+      credentialAvailable: true,
+      isolatedLogin: true,
     });
   });
 

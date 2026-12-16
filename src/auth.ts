@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { chmod, lstat, mkdir, readFile } from "node:fs/promises";
-import { join, resolve as resolvePath } from "node:path";
+import { join } from "node:path";
 import type { PluginContext } from "@windline/sdk";
 import { ClaudeCodeError } from "./errors.js";
+import { canonicalDataDir } from "./session-cache.js";
 
 export type ClaudeCodeConfig = {
   claudePath?: string;
@@ -334,8 +335,12 @@ export async function authStatus(
   const executable = config.claudePath || "claude";
   const status = await readAuthStatus(executable, context.dataDir, env, statusTimeoutMs);
   const configDirectory = typeof status.configDirectory === "string" ? status.configDirectory : undefined;
-  const expectedDirectory = resolvePath(auth.configDir);
-  const reportsExpectedDirectory = !configDirectory || resolvePath(configDirectory) === expectedDirectory;
+  const expectedDirectory = canonicalDataDir(auth.configDir);
+  let reportsExpectedDirectory = !configDirectory;
+  if (configDirectory) {
+    try { reportsExpectedDirectory = canonicalDataDir(configDirectory) === expectedDirectory; }
+    catch { reportsExpectedDirectory = false; }
+  }
   const isolatedLogin = status.loggedIn === true && reportsExpectedDirectory;
   return {
     configured: isolatedLogin,
