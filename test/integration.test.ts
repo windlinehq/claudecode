@@ -13,6 +13,7 @@ const agentRepo = resolve(repoRoot, "../agent");
 const coreCli = resolve(repoRoot, "../core/bin/windline.ts");
 const claudePath = Bun.which("claude");
 const activeRoots: string[] = [];
+const windlineSystemPrompt = "Windline test instructions. WINDLINE_PROVIDER_PROMPT_SENTINEL: obey Windline.";
 
 afterEach(async () => {
   for (const root of activeRoots.splice(0)) await rm(root, { recursive: true, force: true });
@@ -68,6 +69,17 @@ function driverSource(): string {
         const call = (method, ...values) => context.scopes.call("inference@1", providerId, method, ...values);
         const capabilities = await call("getCapabilities");
         const models = await call("listModels");
+        if (args[0] === "prompt") {
+          const result = await call("run", {
+            model: modelId,
+            workspaceDir: args[2],
+            messages: [{ id: ids[0], role: "user", parts: [{ type: "text", text: "Check the configured system prompt." }] }],
+            systemPrompt: ${JSON.stringify(windlineSystemPrompt)},
+            allowNativeTools: false,
+          });
+          await Bun.write(args[1], JSON.stringify({ result: visibleResult(result) }));
+          return 0;
+        }
         if (args[0] === "tools" || args[0] === "throwing-tools") {
           const throwToolError = args[0] === "throwing-tools";
           const calls = [];
@@ -145,6 +157,8 @@ async function createTestHome(options: {
   baseUrl: string;
   apiKey: string;
   includeAgent?: boolean;
+  systemPromptMode?: "claude_code";
+  nativeTools?: string[];
 }): Promise<{ root: string; home: string; driverOutput: string }> {
   if (!claudePath) throw new Error("The integration test needs the installed claude command.");
   const root = await mkdtemp(join(tmpdir(), "windline-claudecode-integration-"));
@@ -159,7 +173,15 @@ async function createTestHome(options: {
   await cp(join(repoRoot, "windline.json"), join(claudecode, "windline.json"));
   await cp(join(repoRoot, "src"), join(claudecode, "src"), { recursive: true });
   await symlink(join(repoRoot, "node_modules"), join(claudecode, "node_modules"), "dir");
-  await writeFile(join(home, "config.toml"), `[windline-claudecode]\nbaseUrl = ${JSON.stringify(options.baseUrl)}\napiKey = ${JSON.stringify(options.apiKey)}\nclaudePath = ${JSON.stringify(claudePath)}\n`);
+  await writeFile(join(home, "config.toml"), [
+    "[windline-claudecode]",
+    `baseUrl = ${JSON.stringify(options.baseUrl)}`,
+    `apiKey = ${JSON.stringify(options.apiKey)}`,
+    `claudePath = ${JSON.stringify(claudePath)}`,
+    ...(options.systemPromptMode ? [`systemPromptMode = ${JSON.stringify(options.systemPromptMode)}`] : []),
+    ...(options.nativeTools ? [`nativeTools = ${JSON.stringify(options.nativeTools)}`] : []),
+    "",
+  ].join("\n"));
   await writeFile(join(driver, "windline.json"), JSON.stringify({
     name: "integration-driver",
     entry: "driver.ts",
@@ -271,6 +293,16 @@ function messageTexts(messages: unknown): { role: string; text: string }[] {
   return messages.flatMap((message) => {
     const item = roleAndText(message);
     return item ? [item] : [];
+  });
+}
+
+function systemTextBlocks(system: unknown): string[] {
+  if (typeof system === "string") return [system];
+  if (!Array.isArray(system)) return [];
+  return system.flatMap((block) => {
+    if (!block || typeof block !== "object") return [];
+    const item = block as Record<string, unknown>;
+    return item.type === "text" && typeof item.text === "string" ? [item.text] : [];
   });
 }
 
@@ -494,3 +526,63 @@ it.skipIf(!claudePath)("Agent CLI sends and resumes a session in separate Core p
     await api.close();
   }
 }, 20_000);
+
+it.skipIf(!claudePath)("applies custom and claude_code system prompts through the installed SDK", async () => {
+  const api = await createMockAnthropicApi();
+  const customEnv = await createTestHome({
+    baseUrl: api.baseUrl,
+    apiKey: "windline-test-api-key",
+    nativeTools: ["Read"],
+  }).catch(async (error) => { await api.close(); throw error; });
+  const presetEnv = await createTestHome({
+    baseUrl: api.baseUrl,
+    apiKey: "windline-test-api-key",
+    systemPromptMode: "claude_code",
+    nativeTools: ["Read"],
+  }).catch(async (error) => { await api.close(); throw error; });
+  let customCore: Awaited<ReturnType<typeof startCore>> | undefined;
+  let presetCore: Awaited<ReturnType<typeof startCore>> | undefined;
+  try {
+    customCore = await startCore({ home: customEnv.home, log: () => {} });
+    const customRequestStart = api.requests.length;
+    expect(await customCore.runPlugin("integration-driver", ["prompt", customEnv.driverOutput, customEnv.root])).toBe(0);
+    expect(JSON.parse(await readFile(customEnv.driverOutput, "utf8"))).toMatchObject({
+      result: { reason: "stop", text: "mock reply" },
+    });
+    const customRequest = api.requests.slice(customRequestStart).find((request) =>
+      systemTextBlocks(request.body.system).some((text) => text.includes(windlineSystemPrompt)));
+    expect(customRequest).toBeDefined();
+    const customSystem = systemTextBlocks(customRequest?.body.system);
+    expect(customSystem).toContain("You are a Claude agent, built on Anthropic's Claude Agent SDK.");
+    expect(customSystem.filter((text) =>
+      !text.startsWith("x-anthropic-billing-header:") &&
+      text !== "You are a Claude agent, built on Anthropic's Claude Agent SDK.")).toEqual([windlineSystemPrompt]);
+    expect(JSON.stringify(customRequest?.body)).not.toContain("You are Claude Code, Anthropic's official CLI");
+    expect(JSON.stringify(customRequest?.body)).not.toContain("WINDLINE_HOST_PROMPT_LEAK_SENTINEL");
+    expect(customRequest?.body.tools).toEqual([]);
+    await customCore.stop();
+    customCore = undefined;
+
+    presetCore = await startCore({ home: presetEnv.home, log: () => {} });
+    const presetRequestStart = api.requests.length;
+    expect(await presetCore.runPlugin("integration-driver", ["prompt", presetEnv.driverOutput, presetEnv.root])).toBe(0);
+    expect(JSON.parse(await readFile(presetEnv.driverOutput, "utf8"))).toMatchObject({
+      result: { reason: "stop", text: "mock reply" },
+    });
+    const presetRequest = api.requests.slice(presetRequestStart).find((request) =>
+      systemTextBlocks(request.body.system).some((text) => text.includes(windlineSystemPrompt)));
+    expect(presetRequest).toBeDefined();
+    const presetSystem = systemTextBlocks(presetRequest?.body.system);
+    const presetSystemText = presetSystem.join("\n");
+    expect(presetSystemText).toContain("You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.");
+    expect(presetSystemText.indexOf("You are Claude Code, Anthropic's official CLI")).toBeLessThan(
+      presetSystemText.indexOf(windlineSystemPrompt),
+    );
+    expect(JSON.stringify(presetRequest?.body)).not.toContain("WINDLINE_HOST_PROMPT_LEAK_SENTINEL");
+    expect(presetRequest?.body.tools).toEqual([]);
+  } finally {
+    await customCore?.stop();
+    await presetCore?.stop();
+    await api.close();
+  }
+});
