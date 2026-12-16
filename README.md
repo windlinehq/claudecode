@@ -23,19 +23,23 @@ ln -s "$(cd ../agent && pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agen
 ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-claudecode/node_modules"
 ```
 
-Configure an API key environment variable or a subscription token environment variable in `$WINDLINE_HOME/config.toml`. Claude Code runs with an isolated config directory owned by the plugin.
+Configure one authentication source in `$WINDLINE_HOME/config.toml`. Claude Code runs with an isolated config directory owned by the plugin.
 
 ```toml
 [windline-claudecode]
 claudePath = "claude" # Optional override; the SDK includes a bundled CLI binary.
 apiKeyEnv = "ANTHROPIC_API_KEY"
-# For OAuth token auth, use this instead of apiKeyEnv:
+# For Anthropic auth-token auth, use this instead of apiKeyEnv:
+# authTokenEnv = "ANTHROPIC_AUTH_TOKEN"
+# For Claude Code OAuth, use this instead of apiKeyEnv:
 # oauthTokenEnv = "CLAUDE_CODE_OAUTH_TOKEN"
+# For a compatible Anthropic gateway, add its URL here:
+# baseUrl = "https://gateway.example/v1"
 ```
 
-For a compatible Anthropic gateway, set `baseUrl` in the same table. The API key and OAuth token values belong in the named environment variables, not in `config.toml`. When using OAuth, the interactive `login` command also stores credentials under the isolated Claude config directory rather than the host Claude Code home.
+`apiKeyEnv`, `authTokenEnv`, and `oauthTokenEnv` name environment variables. Their values belong in the process environment, not in `config.toml`, and only one of these authentication sources can be configured at a time. `baseUrl` is the gateway URL stored in the plugin table; the provider passes it to Claude Code as `ANTHROPIC_BASE_URL`.
 
-The `login` and `logout` commands start `claude auth` through `claudePath` (or `claude` on `PATH`) and need an installed Claude Code CLI. Inference can use the SDK's bundled binary when `claudePath` is omitted.
+The `login` and `logout` commands start `claude auth` through `claudePath` (or `claude` on `PATH`) and need an installed Claude Code CLI. Inference can use the SDK's bundled binary when `claudePath` is omitted. Login state is stored under `$WINDLINE_HOME/data/windline-claudecode/sessions/claude-home`; these commands do not use the host Claude Code home. Run `login` or `logout` only when you mean to change the provider's isolated login state. The live smoke below uses environment-token auth and never runs either command.
 
 Check Core's plugin loading and the available models:
 
@@ -54,16 +58,21 @@ bun ../core/bin/windline.ts plugin claudecode logout
 bun ../core/bin/windline.ts plugin claudecode models --json
 ```
 
-`login` and `logout` operate on the provider's isolated Claude config directory. `status --json` and `models --json` print JSON. API key and OAuth token environment variables are read by the provider when it starts a Claude Code process.
+`login` and `logout` operate on the provider's isolated Claude config directory. `status --json` and `models --json` print JSON. API key, Anthropic auth-token, and OAuth token environment variables are read by the provider when it starts a Claude Code process.
 
 ## Run through the Agent CLI
 
 Core checks permissions at call time. The Agent CLI uses the Core `root` user for commands and the `plugin:windline-agent` principal for delegated Agent and inference calls. Attach the Agent principal to a service user and grant the Agent and provider permissions to that user and `root`:
 
+Run this setup once for each Windline home. First set `WINDLINE_HOME` to the home you intend to use. Save the TypeScript block as `grant-agent-permissions.ts` in this checkout, then run `bun ./grant-agent-permissions.ts` from this repository root. The script refuses to run if `WINDLINE_HOME` is unset, and updates permissions only in that home. It does not change Claude account credentials.
+
 ```ts
 import { startCore } from "@windline/core";
 
-const core = await startCore({ home: process.env.WINDLINE_HOME });
+const home = process.env.WINDLINE_HOME;
+if (!home) throw new Error("Set WINDLINE_HOME to the intended Windline home first.");
+
+const core = await startCore({ home });
 try {
   const serviceId = "windline-agent-service";
   const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
@@ -109,14 +118,16 @@ bun test
 bun run typecheck
 ```
 
-The integration tests use the installed Claude Code command and the real Agent SDK with a local mock Anthropic API. They verify model listing, the Windline MCP tool bridge, native tool disabling, handoff history import, native session resume, and Agent CLI send/resume across separate Core processes. The tests that need the installed command skip when it is unavailable. They make no paid API calls and do not use an account credential.
+The integration tests require an installed Claude Code command on `PATH` and use the real Agent SDK with a local mock Anthropic API. They verify model listing through Core's root plugin command, the Windline MCP tool bridge including its final assistant reply, native tool disabling, handoff history import, native session resume, and Agent CLI send/resume across separate Core processes. These tests make no paid API calls and do not use an account credential. Tests that need Claude Code skip when the command is unavailable.
 
 ## Optional live Haiku smoke test
 
-The live test is skipped unless explicitly enabled. It creates a temporary Windline home, sets `oauthTokenEnv` to `CLAUDE_CODE_OAUTH_TOKEN`, creates an Agent session for `claude-haiku-5-5`, sends two turns through Core's Agent CLI in separate processes, checks random-token recall and the same Claude session UUID, and verifies that the transcript has no tool calls. Set the token in your shell, then run:
+The live test is skipped unless explicitly enabled. It requires an installed `claude` command on `PATH` and both `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` in the test process environment. The test writes a temporary plugin config using `authTokenEnv = "ANTHROPIC_AUTH_TOKEN"` and the supplied `baseUrl`; it does not configure or use `CLAUDE_CODE_OAUTH_TOKEN`, and it never runs `login` or `logout`. It creates an Agent session for `claude-haiku-5-5`, sends two turns through Core's Agent CLI in separate processes, checks recall and the same native Claude session UUID, confirms the assistant model recorded in the transcript is Haiku, and verifies that there are no tool calls. It prints only the model confirmation and two replies on success. CLI commands have a 90-second timeout and the test has an eight-minute overall timeout.
+
+Set both variables in your shell, then run:
 
 ```sh
 WINDLINE_CLAUDE_LIVE=1 bun test test/live.test.ts
 ```
 
-The test removes its temporary Windline home when it finishes. Do not run it unless you intend to make a live Haiku request with the OAuth token available to the test process.
+Set `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` in your shell from your credential and gateway configuration before running the command. The test removes its temporary Windline home when it finishes, and its captured CLI output redacts the supplied token and endpoint on failure. It makes live Haiku requests billed or rate-limited according to your gateway account. It does not read host Claude Code credentials or alter account login state.
