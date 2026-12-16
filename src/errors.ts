@@ -87,7 +87,7 @@ export function errorForSdkFailure(input: {
   const explicitPolicyDenial = [
     "permission_denied", "permission denied", "provider_not_allowed", "provider not allowed",
     "org_pin_mismatch", "org_verify_failed", "gateway_access_denied", "bypass_root",
-    "sideload_flags_disabled", "org_config_refused", "managed_settings_invalid",
+    "sideload_flags_disabled", "org_config_refused", "managed_settings_invalid", "content policy",
   ].some((item) => code.includes(item) || message.includes(item));
 
   if (status === 401) {
@@ -99,12 +99,6 @@ export function errorForSdkFailure(input: {
   } else if (code.includes("rate_limit") || code.includes("overloaded") || status === 429 || status === 529) {
     mapped = "rate_limit";
     retryable = true;
-  } else if (code.includes("model_not_found")) {
-    mapped = "model_not_found";
-  } else if (code.includes("invalid_request") || code.includes("bad_request")) {
-    mapped = "invalid_request";
-  } else if (code.includes("permission_denied") || code.includes("permission") || code.includes("policy")) {
-    mapped = "permission_denied";
   } else if (
     code.includes("context_window") || code.includes("context_length") ||
     status === 413 ||
@@ -113,6 +107,12 @@ export function errorForSdkFailure(input: {
     message.includes("too many tokens")
   ) {
     mapped = "context_overflow";
+  } else if (code.includes("model_not_found")) {
+    mapped = "model_not_found";
+  } else if (code.includes("invalid_request") || code.includes("bad_request")) {
+    mapped = "invalid_request";
+  } else if (code.includes("permission_denied") || code.includes("permission") || code.includes("policy")) {
+    mapped = "permission_denied";
   } else if (code.includes("server_error") || status !== undefined && status >= 500) {
     retryable = true;
   }

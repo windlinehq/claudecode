@@ -32,7 +32,12 @@ describe("Claude Code model catalog and errors", () => {
     expect(errorForSdkFailure({ code: "authentication_failed", status: 401, message: "permission denied" }).code).toBe("auth");
     expect(errorForSdkFailure({ code: "rate_limit", status: 429 }).code).toBe("rate_limit");
     expect(errorForSdkFailure({ code: "server_error", status: 500 }).retryable).toBe(true);
-    expect(errorForSdkFailure({ code: "authentication_failed", status: 403, message: "permission_denied by gateway policy" }).code).toBe("permission_denied");
+    expect(errorForSdkFailure({
+      code: "authentication_failed",
+      status: 403,
+      message: "API Error: 403 upstream error (permission_denied): Your request was blocked by our content policy.",
+    }).code).toBe("permission_denied");
+    expect(errorForSdkFailure({ code: "invalid_request", message: "prompt is too long" }).code).toBe("context_overflow");
   });
 
   it("closes model discovery and stops waiting when aborted", async () => {

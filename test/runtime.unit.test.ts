@@ -220,6 +220,7 @@ describe("Claude Code inference runtime", () => {
     roots.push(dataDir);
     const starts: Array<Record<string, unknown>> = [];
     const events: Array<Record<string, unknown>> = [];
+    const gatewayBody = "API Error: 403 upstream error (permission_denied): Your request was blocked by our content policy. credential=PRIVATE_GATEWAY_SECRET_27ac";
     const failureMessages = [
       { type: "system", subtype: "init", session_id: "native-session" },
       {
@@ -227,15 +228,14 @@ describe("Claude Code inference runtime", () => {
         parent_tool_use_id: null,
         error: "authentication_failed",
         api_error_status: 403,
-        message: { role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0 } },
+        message: { role: "assistant", content: [{ type: "text", text: gatewayBody }], usage: { input_tokens: 0, output_tokens: 0 } },
       },
       {
         type: "result",
         subtype: "success",
         is_error: true,
-        result: "private gateway body should not be returned",
+        result: gatewayBody,
         api_error_status: 403,
-        errors: ["permission_denied: this gateway policy denied the request"],
         usage: { input_tokens: 0, output_tokens: 0 },
       },
     ] as unknown as SDKMessage[];
@@ -270,9 +270,11 @@ describe("Claude Code inference runtime", () => {
 
     expect(result.reason).toBe("error");
     expect(result.text).toBe("");
-    expect(result.text).not.toContain("private gateway body");
     expect(result.error?.code).toBe("permission_denied");
     expect(result.error?.message).not.toContain("sentinel");
+    expect((failureMessages[2] as Record<string, unknown>).errors).toBeUndefined();
+    expect(JSON.stringify({ result, events })).not.toContain(gatewayBody);
+    expect(JSON.stringify({ result, events })).not.toContain("PRIVATE_GATEWAY_SECRET_27ac");
     expect(starts).toHaveLength(1);
     expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
     await runtime.close();

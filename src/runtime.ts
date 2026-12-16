@@ -204,11 +204,19 @@ function runEndSummary(result: InferenceRunResult): InferenceRunEndSummary {
   };
 }
 
-function findStructuredOutputError(result: SDKResultMessage): unknown {
+function findStructuredOutputError(result: SDKResultMessage, assistantError?: SDKAssistantMessage): unknown {
   const raw = result as unknown as Record<string, unknown>;
-  if (typeof raw.startup_failure_reason === "string") return raw.startup_failure_reason;
-  if (Array.isArray(raw.errors)) return raw.errors.filter((item) => typeof item === "string").join(" ");
-  return raw.subtype;
+  const details: string[] = [];
+  if (typeof raw.startup_failure_reason === "string") details.push(raw.startup_failure_reason);
+  if (Array.isArray(raw.errors)) details.push(...raw.errors.filter((item): item is string => typeof item === "string"));
+  if (typeof raw.result === "string") details.push(raw.result);
+  if (assistantError && Array.isArray(assistantError.message.content)) {
+    for (const block of assistantError.message.content) {
+      const item = block as unknown as Record<string, unknown>;
+      if (item.type === "text" && typeof item.text === "string") details.push(item.text);
+    }
+  }
+  return details.length ? details.join(" ") : raw.subtype;
 }
 
 export class ClaudeCodeRuntime {
@@ -500,6 +508,7 @@ export class ClaudeCodeRuntime {
     const completedNativeCalls = new Set<string>();
     let sdkResult: SDKResultMessage | undefined;
     let sdkAssistantError: SDKAssistantMessage["error"];
+    let sdkAssistantErrorMessage: SDKAssistantMessage | undefined;
     let nativeSessionId: string | undefined;
     let currentContextTokens: number | undefined;
     let partialUsage: TokenUsage | undefined;
@@ -517,7 +526,10 @@ export class ClaudeCodeRuntime {
         }
         if (message.type === "assistant") {
           const assistant = message as SDKAssistantMessage;
-          if (assistant.error) sdkAssistantError = assistant.error;
+          if (assistant.error) {
+            sdkAssistantError = assistant.error;
+            sdkAssistantErrorMessage = assistant;
+          }
           if (assistant.parent_tool_use_id === null && Array.isArray(assistant.message.content) && assistant.message.content.some((block) => {
             const type = (block as unknown as Record<string, unknown>).type;
             return type === "text" || type === "thinking" || type === "tool_use";
@@ -570,7 +582,7 @@ export class ClaudeCodeRuntime {
       const mapped = errorForSdkFailure({
         code: sdkAssistantError ?? (sdkResult.subtype === "success" ? "unknown" : sdkResult.subtype),
         status: typeof resultStatus === "number" ? resultStatus : undefined,
-        message: findStructuredOutputError(sdkResult),
+        message: findStructuredOutputError(sdkResult, sdkAssistantErrorMessage),
         signalAborted: signal.aborted,
       });
       return {
