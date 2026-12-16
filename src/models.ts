@@ -1,0 +1,101 @@
+import type { Options, Query, SDKUserMessage, ModelInfo as ClaudeModelInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { ModelInfo, ReasoningEffort } from "@windline/sdk";
+
+export type QueryFactory = (params: {
+  prompt: string | AsyncIterable<SDKUserMessage>;
+  options: Options;
+}) => Query;
+
+const PROVIDER = "windline-claudecode";
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const satisfies readonly ReasoningEffort[];
+const HAIKU_ID = "claude-haiku-5-5";
+
+function staticHaiku(): ModelInfo {
+  return {
+    provider: PROVIDER,
+    id: HAIKU_ID,
+    label: "Claude Haiku 5.5",
+    contextWindow: 1_000_000,
+    supportsTools: true,
+    supportsStreaming: true,
+    supportsStructuredOutput: true,
+    supportsImages: true,
+    efforts: [...EFFORTS],
+    metadata: { source: "Claude Code Agent SDK model catalog fallback" },
+  };
+}
+
+function normalizeModel(model: ClaudeModelInfo): ModelInfo | undefined {
+  const id = typeof model.value === "string" ? model.value.trim() : "";
+  if (!id) return undefined;
+  const efforts = (model.supportedEffortLevels ?? []).filter((effort): effort is ReasoningEffort => EFFORTS.includes(effort));
+  return {
+    provider: PROVIDER,
+    id,
+    label: model.displayName || id,
+    ...(id === HAIKU_ID || model.resolvedModel === HAIKU_ID ? { contextWindow: 1_000_000 } : {}),
+    supportsTools: true,
+    supportsStreaming: true,
+    supportsStructuredOutput: true,
+    supportsImages: true,
+    ...(typeof model.supportsFastMode === "boolean" ? { supportsFast: model.supportsFastMode } : {}),
+    ...(efforts.length ? { efforts: [...new Set(efforts)] } : {}),
+    metadata: {
+      description: model.description,
+      ...(model.resolvedModel ? { resolvedModel: model.resolvedModel } : {}),
+      ...(typeof model.supportsEffort === "boolean" ? { supportsEffort: model.supportsEffort } : {}),
+    },
+  };
+}
+
+export function mapModels(models: readonly ClaudeModelInfo[]): ModelInfo[] {
+  const mapped = models.flatMap((model) => {
+    const row = normalizeModel(model);
+    return row ? [row] : [];
+  });
+  const ids = new Set(mapped.map((model) => model.id));
+  if (!ids.has(HAIKU_ID)) mapped.push(staticHaiku());
+  return mapped;
+}
+
+function waitUntilClosed(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+}
+
+async function* idlePrompt(signal: AbortSignal): AsyncGenerator<never, void, void> {
+  await waitUntilClosed(signal);
+}
+
+export async function fetchModels(
+  factory: QueryFactory,
+  options: Options,
+  signal?: AbortSignal,
+  onClose?: (query: Query) => void,
+): Promise<ModelInfo[]> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) controller.abort();
+  if (controller.signal.aborted) {
+    signal?.removeEventListener("abort", abort);
+    return [];
+  }
+  const queryOptions = { ...options, abortController: controller };
+  let query: Query | undefined;
+  let firstMessage: Promise<unknown> | undefined;
+  try {
+    query = factory({ prompt: idlePrompt(controller.signal), options: queryOptions });
+    firstMessage = query.next().catch(() => undefined);
+    const models = await query.supportedModels();
+    return mapModels(models);
+  } finally {
+    controller.abort();
+    if (query) {
+      try { query.close(); }
+      finally { onClose?.(query); }
+    }
+    signal?.removeEventListener("abort", abort);
+    await firstMessage;
+  }
+}

@@ -10,6 +10,7 @@
     "properties": {
       "claudePath": { "type": "string", "minLength": 1 },
       "oauthTokenEnv": { "type": "string", "minLength": 1 },
+      "authTokenEnv": { "type": "string", "minLength": 1 },
       "apiKeyEnv": { "type": "string", "minLength": 1 },
       "apiKeySecret": { "type": "string", "minLength": 1 },
       "apiKey": { "type": "string", "minLength": 1 },

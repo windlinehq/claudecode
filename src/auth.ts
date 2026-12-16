@@ -1,0 +1,317 @@
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { chmod, lstat, mkdir, readFile } from "node:fs/promises";
+import { join, resolve as resolvePath } from "node:path";
+import type { PluginContext } from "@windline/sdk";
+import { ClaudeCodeError } from "./errors.js";
+
+export type ClaudeCodeConfig = {
+  claudePath?: string;
+  oauthTokenEnv?: string;
+  authTokenEnv?: string;
+  apiKeyEnv?: string;
+  apiKeySecret?: string;
+  apiKey?: string;
+  baseUrl?: string;
+  nativeTools?: string[];
+  handoffTokenCap?: number;
+  sessionCacheTtlDays?: number;
+};
+
+export type AuthResolution = {
+  source: "oauth-env" | "auth-token-env" | "api-key" | "api-key-env" | "api-key-secret" | "isolated-home";
+  fingerprint: string;
+  configured: boolean;
+  configDir: string;
+  baseUrl?: string;
+  environment: Record<string, string>;
+  secretValues: string[];
+};
+
+export type AuthCommand = "login" | "logout";
+
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function sourceCount(config: ClaudeCodeConfig): number {
+  return [config.oauthTokenEnv, config.authTokenEnv, config.apiKeyEnv, config.apiKeySecret, config.apiKey]
+    .filter((value) => typeof value === "string" && value.length > 0).length;
+}
+
+export function validateBaseUrl(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new ClaudeCodeError("invalid_request", "baseUrl must be a valid URL.");
+  }
+  const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && localHosts.has(url.hostname.toLowerCase()))) {
+    throw new ClaudeCodeError("invalid_request", "baseUrl must use HTTPS, or HTTP on localhost for a local test server.");
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new ClaudeCodeError("invalid_request", "baseUrl must not contain credentials, a query, or a fragment.");
+  }
+  return url.toString().replace(/\/$/, "");
+}
+
+function parseSecretReference(value: string): { id: string; provider?: string } {
+  const match = /^secret:([^:]+)(?::([^:]+))?$/.exec(value);
+  if (match) return { id: match[1]!, ...(match[2] ? { provider: match[2] } : {}) };
+  if (!value.trim()) throw new ClaudeCodeError("invalid_request", "apiKeySecret must name a configured secret.");
+  return { id: value };
+}
+
+async function readSecret(context: PluginContext, reference: string): Promise<string> {
+  const selector = parseSecretReference(reference);
+  const providers = selector.provider
+    ? [selector.provider]
+    : context.scopes.providers("secret@1");
+  for (const provider of providers) {
+    try {
+      const result = await context.scopes.call("secret@1", provider, "get", { id: selector.id }) as { value?: unknown };
+      if (typeof result?.value === "string" && result.value.length > 0) return result.value;
+    } catch {
+      // Try other providers without carrying their error text into inference errors.
+    }
+  }
+  throw new ClaudeCodeError("auth", "The configured Claude API key secret could not be read.");
+}
+
+async function isolatedLoginFingerprint(configDir: string): Promise<string> {
+  const credentialFile = join(configDir, ".claude.json");
+  let accountIdentity: Record<string, string> = {};
+  try {
+    const stat = await lstat(credentialFile);
+    if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 1_000_000) {
+      const parsed = JSON.parse(await readFile(credentialFile, "utf8")) as Record<string, unknown>;
+      const oauth = typeof parsed.oauthAccount === "object" && parsed.oauthAccount !== null
+        ? parsed.oauthAccount as Record<string, unknown>
+        : {};
+      for (const key of ["accountUuid", "userID", "userId", "emailAddress", "organizationUuid", "orgUuid"]) {
+        if (typeof oauth[key] === "string" && oauth[key]) accountIdentity[key] = oauth[key] as string;
+      }
+    }
+  } catch {
+    // A signed-in isolated profile may use keychain storage without account metadata here.
+  }
+
+  let credentialDigest = "";
+  try {
+    const credentialPath = join(configDir, ".credentials.json");
+    const stat = await lstat(credentialPath);
+    if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 1_000_000) {
+      credentialDigest = sha256(await readFile(credentialPath, "utf8"));
+    }
+  } catch {
+    // Keychain-backed credentials have no credentials file.
+  }
+  if (!Object.keys(accountIdentity).length && !credentialDigest) return "isolated-home";
+  return sha256(JSON.stringify({ accountIdentity, credentialDigest }));
+}
+
+export async function resolveAuth(
+  context: PluginContext,
+  config: ClaudeCodeConfig,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Promise<AuthResolution> {
+  if (sourceCount(config) > 1) {
+    throw new ClaudeCodeError("invalid_request", "Choose one Claude authentication source: oauthTokenEnv, authTokenEnv, apiKeyEnv, apiKeySecret, or apiKey.");
+  }
+  const configDir = join(context.dataDir, "sessions", "claude-home");
+  const baseUrl = validateBaseUrl(config.baseUrl);
+  let source: AuthResolution["source"] = "isolated-home";
+  let fingerprintSource = await isolatedLoginFingerprint(configDir);
+  const environment: Record<string, string> = {};
+  const secretValues: string[] = [];
+
+  if (config.oauthTokenEnv) {
+    if (!ENV_NAME_RE.test(config.oauthTokenEnv)) throw new ClaudeCodeError("invalid_request", "oauthTokenEnv must be a valid environment variable name.");
+    const token = sourceEnv[config.oauthTokenEnv];
+    if (!token) throw new ClaudeCodeError("auth", "The configured OAuth token environment variable is unavailable.");
+    source = "oauth-env";
+    environment.CLAUDE_CODE_OAUTH_TOKEN = token;
+    secretValues.push(token);
+    fingerprintSource = `oauth-env:${config.oauthTokenEnv}:${sha256(token)}`;
+  } else if (config.authTokenEnv) {
+    if (!ENV_NAME_RE.test(config.authTokenEnv)) throw new ClaudeCodeError("invalid_request", "authTokenEnv must be a valid environment variable name.");
+    const token = sourceEnv[config.authTokenEnv];
+    if (!token) throw new ClaudeCodeError("auth", "The configured gateway auth-token environment variable is unavailable.");
+    source = "auth-token-env";
+    environment.ANTHROPIC_AUTH_TOKEN = token;
+    secretValues.push(token);
+    fingerprintSource = `auth-token-env:${config.authTokenEnv}:${sha256(token)}`;
+  } else if (config.apiKeyEnv) {
+    if (!ENV_NAME_RE.test(config.apiKeyEnv)) throw new ClaudeCodeError("invalid_request", "apiKeyEnv must be a valid environment variable name.");
+    const key = sourceEnv[config.apiKeyEnv];
+    if (!key) throw new ClaudeCodeError("auth", "The configured API key environment variable is unavailable.");
+    source = "api-key-env";
+    environment.ANTHROPIC_API_KEY = key;
+    secretValues.push(key);
+    fingerprintSource = `api-key-env:${config.apiKeyEnv}:${sha256(key)}`;
+  } else if (config.apiKeySecret) {
+    const key = await readSecret(context, config.apiKeySecret);
+    source = "api-key-secret";
+    environment.ANTHROPIC_API_KEY = key;
+    secretValues.push(key);
+    fingerprintSource = `api-key-secret:${sha256(config.apiKeySecret)}:${sha256(key)}`;
+  } else if (config.apiKey) {
+    source = "api-key";
+    environment.ANTHROPIC_API_KEY = config.apiKey;
+    secretValues.push(config.apiKey);
+    fingerprintSource = `api-key:${sha256(config.apiKey)}`;
+  }
+
+  if (baseUrl) environment.ANTHROPIC_BASE_URL = baseUrl;
+  return {
+    source,
+    fingerprint: sha256(JSON.stringify({ source, baseUrl: baseUrl ?? "", credential: fingerprintSource })),
+    configured: source !== "isolated-home",
+    configDir,
+    ...(baseUrl ? { baseUrl } : {}),
+    environment,
+    secretValues,
+  };
+}
+
+export function minimalEnvironment(
+  configDir: string,
+  scratchDir: string,
+  extra: Record<string, string> = {},
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    HOME: configDir,
+    CLAUDE_CONFIG_DIR: configDir,
+    CLAUDE_CODE_PROJECT_DIR_NAME: "windline",
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+    ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+    CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
+    CLAUDE_CODE_STARTUP_FAILURE_RESULTS: "1",
+    DISABLE_AUTO_COMPACT: "1",
+    ENABLE_TOOL_SEARCH: "false",
+    TMPDIR: scratchDir,
+    TEMP: scratchDir,
+    TMP: scratchDir,
+  };
+  for (const name of ["PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "ComSpec", "PATHEXT"]) {
+    const value = sourceEnv[name];
+    if (value) env[name] = value;
+  }
+  return Object.assign(env, extra);
+}
+
+async function ensurePrivateDirectory(path: string): Promise<void> {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ClaudeCodeError("provider_unavailable", "Claude isolation directories must be real directories.");
+  await chmod(path, 0o700);
+}
+
+export async function authStatus(context: PluginContext, config: ClaudeCodeConfig): Promise<Record<string, unknown>> {
+  const baseUrl = validateBaseUrl(config.baseUrl);
+  const explicitAuth = sourceCount(config) > 0;
+  if (explicitAuth) {
+    try {
+      const auth = await resolveAuth(context, config);
+      return {
+        configured: true,
+        source: auth.source,
+        credentialAvailable: true,
+        baseUrlConfigured: baseUrl !== undefined,
+        isolatedLogin: false,
+      };
+    } catch {
+      return {
+        configured: false,
+        source: "unavailable-configured-source",
+        credentialAvailable: false,
+        baseUrlConfigured: baseUrl !== undefined,
+        isolatedLogin: false,
+      };
+    }
+  }
+
+  const auth = await resolveAuth(context, config);
+  await ensurePrivateDirectory(auth.configDir);
+  const scratchDir = join(context.dataDir, "scratch", "tmp");
+  await ensurePrivateDirectory(scratchDir);
+  const env = minimalEnvironment(auth.configDir, scratchDir, auth.environment);
+  const executable = config.claudePath || "claude";
+  const status = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const child = spawn(executable, ["auth", "status"], { cwd: context.dataDir, env, stdio: ["ignore", "pipe", "ignore"] });
+    let stdout = "";
+    let tooLarge = false;
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += chunk.toString();
+      if (stdout.length > 64_000) {
+        tooLarge = true;
+        child.kill("SIGTERM");
+      }
+    });
+    child.once("error", () => reject(new ClaudeCodeError("provider_unavailable", "Could not start the Claude authentication status command.")));
+    child.once("close", (code) => {
+      if (tooLarge) {
+        reject(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
+        return;
+      }
+      let parsed: unknown;
+      try { parsed = JSON.parse(stdout); }
+      catch {
+        reject(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        reject(new ClaudeCodeError("provider_error", "Claude authentication status returned invalid output."));
+        return;
+      }
+      if (code !== 0 && code !== 1) {
+        reject(new ClaudeCodeError("provider_error", "Claude authentication status command failed."));
+        return;
+      }
+      resolve(parsed as Record<string, unknown>);
+    });
+  });
+  const configDirectory = typeof status.configDirectory === "string" ? status.configDirectory : undefined;
+  const expectedDirectory = resolvePath(auth.configDir);
+  const reportsExpectedDirectory = !configDirectory || resolvePath(configDirectory) === expectedDirectory;
+  const isolatedLogin = status.loggedIn === true && reportsExpectedDirectory;
+  return {
+    configured: isolatedLogin,
+    source: isolatedLogin ? "isolated-home" : "none",
+    credentialAvailable: isolatedLogin,
+    baseUrlConfigured: baseUrl !== undefined,
+    isolatedLogin,
+    ...(typeof status.authMethod === "string" ? { authMethod: status.authMethod } : {}),
+    ...(typeof status.loginExpiresAt === "string" || status.loginExpiresAt === null ? { loginExpiresAt: status.loginExpiresAt } : {}),
+  };
+}
+
+export async function runAuthCommand(context: PluginContext, config: ClaudeCodeConfig, command: AuthCommand): Promise<void> {
+  if (sourceCount(config) > 0) {
+    throw new ClaudeCodeError("permission_denied", "Interactive Claude login and logout are disabled while explicit credentials are configured.");
+  }
+  const auth = await resolveAuth(context, { ...config, oauthTokenEnv: undefined, apiKeyEnv: undefined, apiKeySecret: undefined, apiKey: undefined });
+  await ensurePrivateDirectory(auth.configDir);
+  const scratchDir = join(context.dataDir, "scratch", "tmp");
+  await ensurePrivateDirectory(scratchDir);
+  const env = minimalEnvironment(auth.configDir, scratchDir, auth.environment);
+  const executable = config.claudePath || "claude";
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(executable, ["auth", command], {
+      cwd: context.dataDir,
+      env,
+      stdio: command === "login" ? "inherit" : ["ignore", "ignore", "inherit"],
+    });
+    child.once("error", () => reject(new ClaudeCodeError("provider_unavailable", "Could not start the Claude authentication command.")));
+    child.once("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new ClaudeCodeError("provider_error", `Claude authentication command exited with code ${String(code)}.`));
+    });
+  });
+}
