@@ -16,10 +16,17 @@
       "apiKey": { "type": "string", "minLength": 1 },
       "baseUrl": { "type": "string", "minLength": 1 },
       "systemPromptMode": { "type": "string", "enum": ["custom", "claude_code"] },
+      "allowBackgroundTasks": { "type": "boolean", "description": "Allow Claude background execution during approved native runs. Defaults to true." },
+      "showDiscoveredSkills": { "type": "boolean", "description": "Show Claude Code skills from the workspace and user skill directories on native runs with Skill enabled. Defaults to false." },
       "nativeTools": {
         "type": "array",
         "uniqueItems": true,
-        "items": { "type": "string", "minLength": 1 }
+        "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" }
+      },
+      "disabledTools": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" }
       },
       "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
       "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 }

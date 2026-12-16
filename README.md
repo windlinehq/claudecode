@@ -51,11 +51,30 @@ systemPromptMode = "claude_code"
 
 Claude Code CLI version 2.1.327 or newer is required for inference and for `login` or `logout`. The provider runs `claudePath` when set, or `claude` from `PATH` otherwise; it does not fall back to a bundled CLI. Login state is stored under `$WINDLINE_HOME/data/windline-claudecode/sessions/claude-home`, separate from the host Claude Code home. The live smoke below uses environment-token auth and never runs either command.
 
-Each inference call sends its new input and optional `systemPrompt` to the SDK. In the default `custom` mode, the provider uses Windline's prompt and does not load host Claude settings, `CLAUDE.md` instructions, plugins, skills, or host MCP configuration. In `claude_code` mode, it keeps Claude Code's built-in prompt and appends Windline's instructions. For Windline sessions, prior conversation history is rebuilt from the canonical handoff and selected to fit the prompt budget. The default `handoffTokenCap` is 16,000 tokens; older entries may be omitted when the history does not fit.
+Each inference call sends its new input and optional `systemPrompt` to the SDK. In the default `custom` mode, the provider uses Windline's prompt. It keeps host settings, `CLAUDE.md` instructions, plugins and host MCP configuration isolated. Skill discovery is separately configurable. In `claude_code` mode, it keeps Claude Code's built-in prompt and appends Windline's instructions. For Windline sessions, prior conversation history is rebuilt from the canonical handoff and selected to fit the prompt budget. The default `handoffTokenCap` is 16,000 tokens; older entries may be omitted when the history does not fit.
 
 Claude Code's native automatic and idle compaction are disabled, and this provider does not expose Claude Code's native `/compact` operation. Windline's agent can summarize canonical conversation history for later handoffs, but this does not shrink Claude Code's active native transcript. Long native sessions can still reach the model's context limit.
 
-Claude Code native tools are disabled by default. To allow selected native tools, configure their names in `nativeTools`, request `allowNativeTools` on the inference call, and grant `inference.native_tools.use` to the caller. Windline tools supplied through `tools@1` use the separate MCP bridge and do not require enabling native tools.
+## Native tools and skills
+
+Merge the relevant settings into the existing sections in `$WINDLINE_HOME/config.toml`.
+
+```toml
+[windline-agent]
+allowUnmediatedNativeTools = true
+
+[windline-claudecode]
+disabledTools = []
+allowBackgroundTasks = true
+showDiscoveredSkills = true
+```
+
+- `disabledTools` excludes built-ins by exact SDK name. For example, `["Bash", "ToolSearch"]` disables Bash and tool search. The optional `nativeTools` allowlist narrows the SDK catalog first. An empty `nativeTools` list excludes all built-ins.
+- Tool search is enabled on authorized runs when `ToolSearch` is eligible. Claude may omit it if there are no tools to discover.
+- `allowBackgroundTasks` defaults to `true` on authorized native runs. Set it to `false` to remove Claude's background execution option. The SDK query still ends when the turn finishes.
+- `showDiscoveredSkills` defaults to `false`. Set it to `true` with `Skill` enabled to show Claude's built-in skills and discover skills under the workspace's `.claude/skills`, the service user's `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills`, and Windline's isolated Claude profile. The skill directories appear under `project-skills`, `user-skills` and `windline-skills` respectively. Claude sees their names and descriptions and can request their instructions. Enable this only for skills you intend to share with the model. Windline does not load the surrounding project or user settings, hooks or MCP configuration.
+
+The caller must set `allowNativeTools`, hold `inference.native_tools.use`, and supply `requestApproval` for native tools to be exposed in a run. Every eligible native tool call is forced through the callback, including tools the SDK would normally auto-approve, and is denied unless the callback explicitly returns `true`. Without that callback, native tools are omitted and denied. The prompt includes the SDK operation title and operation parameters such as the command, file path, or URL. Common inline credential values are redacted, long commands retain their suffix, and raw tool input is not sent in metadata. Approval is per call and does not add persistent permissions. Windline tools supplied through `tools@1` use the MCP bridge and receive one Agent approval prompt at dispatch.
 
 Check Core's plugin loading and the available models:
 
@@ -104,6 +123,8 @@ try {
     "inference.models.read",
     "inference.run",
     "inference.providers.windline-claudecode.run",
+    // Include this grant for native tools.
+    // "inference.native_tools.use",
   ];
   for (const permission of grants) {
     core.permissions.grantUserPermission(service.id, permission);
@@ -126,7 +147,7 @@ bun ../core/bin/windline.ts plugin agent session send SESSION_ID "Summarize this
 bun ../core/bin/windline.ts plugin agent session resume SESSION_ID
 ```
 
-`session resume` reads one follow-up message per line and exits on EOF. Press Ctrl-D in an interactive terminal when finished. The default provider configuration disables Claude Code's native tools. Windline tool calls use the `tools@1` bridge.
+`session resume` reads one follow-up message per line and exits on EOF. Press Ctrl-D in an interactive terminal when finished. Agent requires explicit native tool opt-in and permission grants. Windline tool calls use the `tools@1` bridge.
 
 ## Tests
 

@@ -16,6 +16,9 @@ export type ClaudeCodeConfig = {
   baseUrl?: string;
   systemPromptMode?: "custom" | "claude_code";
   nativeTools?: string[];
+  disabledTools?: string[];
+  allowBackgroundTasks?: boolean;
+  showDiscoveredSkills?: boolean;
   handoffTokenCap?: number;
   sessionCacheTtlDays?: number;
 };
@@ -194,11 +197,9 @@ export function minimalEnvironment(
     CLAUDE_CODE_PROJECT_DIR_NAME: "windline",
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
     ENABLE_CLAUDEAI_MCP_SERVERS: "false",
-    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
     CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
     CLAUDE_CODE_STARTUP_FAILURE_RESULTS: "1",
     DISABLE_AUTO_COMPACT: "1",
-    ENABLE_TOOL_SEARCH: "false",
     TMPDIR: scratchDir,
     TEMP: scratchDir,
     TMP: scratchDir,

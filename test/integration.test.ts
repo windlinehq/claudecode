@@ -115,6 +115,22 @@ function driverSource(): string {
           return 0;
         }
 
+        if (args[0] === "native-read") {
+          const approvals = [];
+          const events = [];
+          const result = await call("run", {
+            model: modelId,
+            workspaceDir: args[2],
+            messages: [{ id: ids[0], role: "user", parts: [{ type: "text", text: "Please perform the requested native Read tool operation. NATIVE_READ_PATH:" + args[3] }] }],
+            allowNativeTools: true,
+          }, {
+            async requestApproval(request) { approvals.push(request); return true; },
+            onEvent(event) { events.push(event); },
+          });
+          await Bun.write(args[1], JSON.stringify({ result: visibleResult(result), approvals, events }));
+          return 0;
+        }
+
         const history = [
           entry(ids[0], 1, "user", "Remember this imported phrase: windline-history-sentinel-7f4c."),
           entry(ids[1], 2, "assistant", "I will remember the imported phrase."),
@@ -159,6 +175,10 @@ async function createTestHome(options: {
   includeAgent?: boolean;
   systemPromptMode?: "claude_code";
   nativeTools?: string[];
+  showDiscoveredSkills?: boolean;
+  allowBackgroundTasks?: boolean;
+  disabledTools?: string[];
+  grantNativeTools?: boolean;
 }): Promise<{ root: string; home: string; driverOutput: string }> {
   if (!claudePath) throw new Error("The integration test needs the installed claude command.");
   const root = await mkdtemp(join(tmpdir(), "windline-claudecode-integration-"));
@@ -180,6 +200,9 @@ async function createTestHome(options: {
     `claudePath = ${JSON.stringify(claudePath)}`,
     ...(options.systemPromptMode ? [`systemPromptMode = ${JSON.stringify(options.systemPromptMode)}`] : []),
     ...(options.nativeTools ? [`nativeTools = ${JSON.stringify(options.nativeTools)}`] : []),
+    ...(options.disabledTools ? [`disabledTools = ${JSON.stringify(options.disabledTools)}`] : []),
+    ...(options.showDiscoveredSkills === undefined ? [] : [`showDiscoveredSkills = ${options.showDiscoveredSkills}`]),
+    ...(options.allowBackgroundTasks === undefined ? [] : [`allowBackgroundTasks = ${options.allowBackgroundTasks}`]),
     "",
   ].join("\n"));
   await writeFile(join(driver, "windline.json"), JSON.stringify({
@@ -202,11 +225,13 @@ async function createTestHome(options: {
     const serviceId = "claudecode-integration-driver";
     const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
     core.permissions.attachPrincipal("plugin:integration-driver", service.id);
-    for (const permission of [
+    const grants = [
       "inference.models.read",
       "inference.run",
       "inference.providers.windline-claudecode.run",
-    ]) {
+    ];
+    if (options.grantNativeTools) grants.push("inference.native_tools.use");
+    for (const permission of grants) {
       core.permissions.grantUserPermission(service.id, permission);
     }
     core.permissions.grantUserPermission("root", "inference.models.read");
@@ -355,9 +380,9 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
     };
     expect(output.capabilities).toMatchObject({
       canDisableNativeTools: true,
-      nativeToolsDisabled: true,
-      unmediatedNativeTools: [],
+      nativeToolsDisabled: false,
     });
+    expect(output.capabilities.unmediatedNativeTools).toContainEqual(expect.objectContaining({ name: "Read", enabledByDefault: false }));
     expect(output.models).toContainEqual(expect.objectContaining({ id: "claude-haiku-5-5" }));
     expect(output.result).toMatchObject({ reason: "stop", text: "mock tool completed" });
     expect(output.calls).toHaveLength(1);
@@ -420,6 +445,67 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
   }
 });
 
+for (const enabled of [false, true]) {
+  it.skipIf(!claudePath)(`configures discovery, background execution and tool search (enabled=${enabled})`, async () => {
+    const api = await createMockAnthropicApi();
+    const env = await createTestHome({
+      baseUrl: api.baseUrl, apiKey: "windline-test-api-key", grantNativeTools: true,
+      ...(enabled ? { showDiscoveredSkills: true } : { disabledTools: ["ToolSearch"], allowBackgroundTasks: false }),
+    });
+    const dir = join(env.root, ".claude", "skills", "orchard-guide");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "SKILL.md"), "---\nname: orchard-guide\ndescription: Use for orchard planning.\n---\nChoose a tree.");
+    const target = join(env.root, "fixture.txt");
+    await writeFile(target, "hello");
+    const core = await startCore({ home: env.home, log: () => {} });
+    try {
+      expect(await core.runPlugin("integration-driver", ["native-read", env.driverOutput, env.root, target])).toBe(0);
+      const body = api.requests.find((request) => Array.isArray(request.body.tools))?.body;
+      const tools = body?.tools as Array<{ name: string; input_schema?: { properties?: Record<string, unknown> } }>;
+      expect(tools.some((tool) => tool.name === "ToolSearch")).toBe(enabled);
+      expect(Object.hasOwn(tools.find((tool) => tool.name === "Bash")?.input_schema?.properties ?? {}, "run_in_background")).toBe(enabled);
+      expect(JSON.stringify(body).includes("orchard-guide")).toBe(enabled);
+      expect(JSON.stringify(body)).not.toContain("WINDLINE_HOST_PROMPT_LEAK_SENTINEL");
+    } finally {
+      await core.stop();
+      await api.close();
+    }
+  }, 60_000);
+}
+
+it.skipIf(!claudePath)("forces a built-in Read through requestApproval with the installed Claude SDK", async () => {
+  const api = await createMockAnthropicApi();
+  const env = await createTestHome({
+    baseUrl: api.baseUrl,
+    apiKey: "windline-test-api-key",
+    nativeTools: ["Read"],
+    grantNativeTools: true,
+  }).catch(async (error) => { await api.close(); throw error; });
+  const filePath = join(env.root, "native-read.txt");
+  const fileContent = "real SDK native Read approval fixture";
+  await writeFile(filePath, fileContent);
+  const core = await startCore({ home: env.home, log: () => {} });
+  try {
+    expect(await core.runPlugin("integration-driver", ["native-read", env.driverOutput, env.root, filePath])).toBe(0);
+    const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
+      result: { reason: string; text: string };
+      approvals: Array<{ prompt: string; toolCallId?: string; metadata?: Record<string, unknown> }>;
+      events: Array<{ type: string; mediation?: string; name?: string }>;
+    };
+    expect(output.result.reason).toBe("stop");
+    expect(output.approvals).toHaveLength(1);
+    expect(output.approvals[0]?.prompt).toContain(filePath);
+    expect(output.approvals[0]?.toolCallId).toBeString();
+    expect(output.events).toContainEqual(expect.objectContaining({ type: "tool_call_start", name: "Read", mediation: "native" }));
+    expect(JSON.stringify(api.requests)).toContain(fileContent);
+    expect(api.requests.some((request) => Array.isArray(request.body.tools) && request.body.tools.some((tool) =>
+      tool && typeof tool === "object" && (tool as Record<string, unknown>).name === "Read"))).toBe(true);
+  } finally {
+    await core.stop();
+    await api.close();
+  }
+}, 60_000);
+
 it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same Claude UUID", async () => {
   const api = await createMockAnthropicApi();
   const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" })
@@ -437,7 +523,7 @@ it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same 
       firstNativeSessionId: string;
       secondNativeSessionId: string;
     };
-    expect(output.capabilities.nativeToolsDisabled).toBe(true);
+    expect(output.capabilities.nativeToolsDisabled).toBe(false);
     expect(output.first.reason).toBe("stop");
     expect(output.second.reason).toBe("stop");
     expect(output.secondNativeSessionId).toBe(output.firstNativeSessionId);

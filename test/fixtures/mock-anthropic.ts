@@ -59,6 +59,11 @@ function hasToolResult(messages: unknown): boolean {
   });
 }
 
+function requestedReadPath(messages: unknown): string | undefined {
+  const match = messageText(messages).match(/NATIVE_READ_PATH:([^\n]+)/);
+  return match?.[1]?.trim();
+}
+
 function hasErrorToolResult(messages: unknown): boolean {
   if (!Array.isArray(messages)) return false;
   return messages.some((message) => {
@@ -82,9 +87,13 @@ function sseEvent(event: string, data: unknown): string {
 
 function responseFrames(request: Record<string, unknown>, id: string): string[] {
   const messages = request.messages;
-  const shouldCallTool = messageText(messages).toLowerCase().includes("call the windline tool") && !hasToolResult(messages);
-  const block = shouldCallTool
-    ? { type: "tool_use", id: `toolu_${id}`, name: "mcp__windline__echo", input: {} }
+  const nativeReadPath = requestedReadPath(messages);
+  const shouldCallNativeRead = Boolean(nativeReadPath) && !hasToolResult(messages);
+  const shouldCallTool = !nativeReadPath && messageText(messages).toLowerCase().includes("call the windline tool") && !hasToolResult(messages);
+  const block = shouldCallNativeRead
+    ? { type: "tool_use", id: `toolu_${id}`, name: "Read", input: { file_path: nativeReadPath } }
+    : shouldCallTool
+    ? { type: "tool_use", id: `toolu_${id}`, name: "mcp__windline__echo", input: { value: "from mock API" } }
     : { type: "text", text: replyText(messages) };
   const isTool = block.type === "tool_use";
   const frames = [
@@ -105,7 +114,7 @@ function responseFrames(request: Record<string, unknown>, id: string): string[] 
       type: "content_block_start",
       index: 0,
       content_block: isTool
-        ? { type: "tool_use", id: `toolu_${id}`, name: "mcp__windline__echo", input: {} }
+        ? { type: "tool_use", id: block.id, name: block.name, input: {} }
         : { type: "text", text: "" },
     }),
   ];
@@ -113,7 +122,7 @@ function responseFrames(request: Record<string, unknown>, id: string): string[] 
     frames.push(sseEvent("content_block_delta", {
       type: "content_block_delta",
       index: 0,
-      delta: { type: "input_json_delta", partial_json: JSON.stringify({ value: "from mock API" }) },
+      delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) },
     }));
   } else {
     frames.push(sseEvent("content_block_delta", {
@@ -161,17 +170,21 @@ export async function createMockAnthropicApi(): Promise<MockAnthropicApi> {
     const id = `msg_${++sequence}`;
     const frames = responseFrames(body, id);
     if (body.stream === false) {
-      const tool = messageText(body.messages).toLowerCase().includes("call the windline tool") && !hasToolResult(body.messages);
+      const nativeReadPath = requestedReadPath(body.messages);
+      const nativeRead = Boolean(nativeReadPath) && !hasToolResult(body.messages);
+      const tool = !nativeReadPath && messageText(body.messages).toLowerCase().includes("call the windline tool") && !hasToolResult(body.messages);
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({
         id,
         type: "message",
         role: "assistant",
         model: body.model,
-        content: tool
+        content: nativeRead
+          ? [{ type: "tool_use", id: `toolu_${id}`, name: "Read", input: { file_path: nativeReadPath } }]
+          : tool
           ? [{ type: "tool_use", id: `toolu_${id}`, name: "mcp__windline__echo", input: { value: "from mock API" } }]
           : [{ type: "text", text: replyText(body.messages) }],
-        stop_reason: tool ? "tool_use" : "end_turn",
+        stop_reason: nativeRead || tool ? "tool_use" : "end_turn",
         stop_sequence: null,
         usage: { input_tokens: 12, output_tokens: 3 },
       }));

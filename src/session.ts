@@ -43,6 +43,7 @@ export type PrepareTurnArgs = {
   systemPromptMode?: "custom" | "claude_code";
   /** Non-secret fingerprint of the selected auth mode/account/backend. */
   authKey: string;
+  nativeConfig?: { nativeTools: string[]; showSkills: boolean; background: boolean };
   req: InferenceRunRequest;
   opts: InferenceRunOptions;
   config?: PrepareTurnConfig;
@@ -92,6 +93,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       systemPromptHash,
       tools: toolSpecs,
       allowNativeTools: req.allowNativeTools === true,
+      nativeConfig: args.nativeConfig,
     });
 
     const baseRecord = await cache.get(handoff.sessionId);

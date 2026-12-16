@@ -137,6 +137,23 @@ async function makeRuntime(
 }
 
 describe("Claude Code inference runtime", () => {
+  it("advertises configured native tools as opt-in capabilities", async () => {
+    const enabled = await makeRuntime({ baseUrl: "http://localhost:43121", nativeTools: ["Read"] });
+    const defaults = await makeRuntime({ baseUrl: "http://localhost:43121", disabledTools: ["Read", "Bash"] });
+    const disabled = await makeRuntime({ baseUrl: "http://localhost:43121", nativeTools: [], disabledTools: ["Read"] });
+    const enabledCapabilities = await enabled.runtime.scope().getCapabilities({ caller: "unit-test" });
+    expect(enabledCapabilities.nativeToolsDisabled).toBe(false);
+    expect(enabledCapabilities.unmediatedNativeTools.map(({ name }) => name)).toEqual(["Read"]);
+    const defaultCapabilities = await defaults.runtime.scope().getCapabilities({ caller: "unit-test" });
+    expect(defaultCapabilities.nativeToolsDisabled).toBe(false);
+    expect(defaultCapabilities.unmediatedNativeTools.map(({ name }) => name)).not.toContain("Read");
+    expect(defaultCapabilities.unmediatedNativeTools.map(({ name }) => name)).not.toContain("Bash");
+    expect((await disabled.runtime.scope().getCapabilities({ caller: "unit-test" })).nativeToolsDisabled).toBe(true);
+    await enabled.runtime.close();
+    await defaults.runtime.close();
+    await disabled.runtime.close();
+  });
+
   it("streams a validated response with isolated options, a concrete tool policy, and redacted events", async () => {
     const { runtime, queries, closeCounts, starts } = await makeRuntime({ baseUrl: "http://127.0.0.1:43121", nativeTools: ["Read"] });
     const events: Array<Record<string, unknown>> = [];
@@ -163,6 +180,7 @@ describe("Claude Code inference runtime", () => {
         call: async () => ({ content: [{ type: "text", text: "echoed" }] }),
       },
       onEvent: (event) => events.push(event as unknown as Record<string, unknown>),
+      requestApproval: async () => true,
     });
 
     expect(result).toMatchObject({ reason: "stop", text: "hello", structuredOutput: { ok: true } });
@@ -178,7 +196,7 @@ describe("Claude Code inference runtime", () => {
     expect(runOptions.settingsDelivery).toBe("initialize");
     expect(Object.hasOwn(runOptions, "maxTurns")).toBe(false);
     expect(runOptions.tools).toEqual(["Read"]);
-    expect(runOptions.allowedTools).toEqual(["mcp__windline__echo", "Read"]);
+    expect(runOptions.allowedTools).toEqual(["mcp__windline__echo"]);
     expect(runOptions.persistSession).toBe(false);
     expect(runOptions.outputFormat).toMatchObject({ type: "json_schema" });
     expect(runOptions.systemPrompt).toEqual({ type: "custom", prompt: "", snapshot: false });
@@ -194,6 +212,73 @@ describe("Claude Code inference runtime", () => {
     expect(closeCounts).toEqual([1, 1]);
     await runtime.close();
     expect(closeCounts).toEqual([1, 1]);
+  });
+
+  it("routes configured native tool permission prompts through the caller and fails closed", async () => {
+    const { runtime, queries } = await makeRuntime({ baseUrl: "http://localhost:43121", nativeTools: ["Read", "Edit"] });
+    const approvals: Array<Record<string, unknown>> = [];
+    let approvalFailure = false;
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      allowNativeTools: true,
+      messages: [{ id: "message-approval", role: "user", parts: [{ type: "text", text: "read a file" }] }],
+    }, { requestApproval: async (request) => {
+      approvals.push(request);
+      if (approvalFailure) throw new Error("approval channel failed");
+      return true;
+    } });
+
+    const options = queries[1]!;
+    expect(options.allowedTools).toEqual([]);
+    expect(options.tools).toEqual(["Read", "Edit"]);
+    expect(options.canUseTool).toBeFunction();
+    expect(options.permissionPrompts).toBe("host");
+    const hooks = options.hooks as { PreToolUse: Array<{ hooks: Array<(input: Record<string, unknown>) => Promise<Record<string, unknown>>> }> };
+    const preToolUse = hooks.PreToolUse[0]!.hooks[0]!;
+    expect((await preToolUse({ hook_event_name: "PreToolUse", tool_name: "Read" })).hookSpecificOutput).toMatchObject({ permissionDecision: "ask" });
+    expect(await preToolUse({ hook_event_name: "PreToolUse", tool_name: "mcp__windline__lookup" })).toEqual({});
+    const canUseTool = options.canUseTool as (name: string, input: Record<string, unknown>, details: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    const permission = {
+      toolUseID: "tool-read-1",
+      signal: new AbortController().signal,
+      title: "Read /tmp/example.txt",
+      description: "Read one file",
+    };
+    expect(await canUseTool("Read", { file_path: "/tmp/example.txt" }, permission)).toEqual({ behavior: "allow", toolUseID: "tool-read-1" });
+    expect(approvals).toEqual([{
+      prompt: "Read /tmp/example.txt\nAction: Read (file_path=/tmp/example.txt)",
+      toolCallId: "tool-read-1",
+      metadata: { toolName: "Read", description: "Read one file" },
+    }]);
+    const commandApproval = await canUseTool("Read", { command: "curl -H 'Authorization: Bearer secret-value' https://example.test" }, {
+      toolUseID: "tool-read-command",
+      signal: new AbortController().signal,
+    });
+    expect(commandApproval.behavior).toBe("allow");
+    expect(approvals.at(-1)?.prompt).toContain("Command:");
+    expect(approvals.at(-1)?.prompt).not.toContain("secret-value");
+    const editApproval = await canUseTool("Edit", { file_path: "/workspace/example.ts", old_string: "old", new_string: "new" }, {
+      toolUseID: "tool-edit-1",
+      signal: new AbortController().signal,
+    });
+    expect(editApproval.behavior).toBe("allow");
+    expect(approvals.at(-1)?.prompt).toContain("Action: Edit (file_path=/workspace/example.ts)");
+    const longCommand = `start-${"x".repeat(1_500)}-suffix-marker`;
+    await canUseTool("Read", { command: longCommand }, { ...permission, toolUseID: "tool-read-long" });
+    expect(approvals.at(-1)?.prompt).toContain("suffix-marker");
+    expect((await canUseTool("Bash", {}, permission)).behavior).toBe("deny");
+    expect(await canUseTool("mcp__windline__lookup", {}, {
+      ...permission,
+      mcpServer: { source: "sdk", name: "windline" },
+    })).toEqual({ behavior: "allow", toolUseID: "tool-read-1" });
+    expect((await canUseTool("mcp__other__lookup", {}, {
+      ...permission,
+      mcpServer: { source: "sdk", name: "other" },
+    })).behavior).toBe("deny");
+    approvalFailure = true;
+    expect(await canUseTool("Read", {}, { ...permission, toolUseID: "tool-read-2" })).toMatchObject({ behavior: "deny", toolUseID: "tool-read-2" });
+    expect(result.reason).toBe("stop");
+    await runtime.close();
   });
 
   it("keeps streamed steps, rounds effort upward, and gates adaptive summarized thinking on model support", async () => {
@@ -677,6 +762,45 @@ describe("Claude Code inference runtime", () => {
     expect(result.error?.code).toBe("permission_denied");
     expect(queries).toHaveLength(0);
     expect(starts).toHaveLength(0);
+    await runtime.close();
+  });
+
+  it("does not expose configured native tools when no approval callback is supplied", async () => {
+    const { runtime, queries } = await makeRuntime({
+      baseUrl: "http://localhost:43121", nativeTools: ["Read", "Bash", "Skill", "ToolSearch"],
+      showDiscoveredSkills: true, allowBackgroundTasks: true,
+    });
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      allowNativeTools: true,
+      messages: [{ id: "message-no-approval", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    });
+    const runOptions = queries[1]!;
+    expect(runOptions.tools).toEqual([]);
+    expect(runOptions.allowedTools).toEqual([]);
+    expect(runOptions.disallowedTools).toEqual(["Read", "Bash", "Skill", "ToolSearch"]);
+    expect(runOptions.skills).toEqual([]);
+    expect(runOptions.plugins).toEqual([]);
+    expect(runOptions.env).toMatchObject({ ENABLE_TOOL_SEARCH: "false", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" });
+    expect(runOptions.canUseTool).toBeUndefined();
+    expect(runOptions.hooks).toBeUndefined();
+    expect(result.reason).toBe("stop");
+    await runtime.close();
+  });
+
+  it("respects Skill and ToolSearch exclusions even when discovery is requested", async () => {
+    const { runtime, queries } = await makeRuntime({
+      baseUrl: "http://localhost:43121", showDiscoveredSkills: true,
+      nativeTools: ["Read", "Bash", "Skill", "ToolSearch"], disabledTools: ["Skill", "ToolSearch"],
+    });
+    await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5", allowNativeTools: true,
+      messages: [{ id: "message", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }, { requestApproval: async () => true });
+    expect(queries[1]).toMatchObject({
+      tools: ["Read", "Bash"], skills: [], plugins: [], settingSources: [],
+      env: { ENABLE_TOOL_SEARCH: "false", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0" },
+    });
     await runtime.close();
   });
 

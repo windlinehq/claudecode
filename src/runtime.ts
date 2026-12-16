@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, open, readFile, rm, stat } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, rm, stat, symlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  BUILTIN_TOOL_NAMES,
   query as sdkQuery,
   type Options,
   type Query,
@@ -62,6 +64,28 @@ type AttemptResult = {
 
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
   try { callback?.(event); } catch { /* Consumer callbacks must not break stream settlement. */ }
+}
+
+function approvalPrompt(toolName: string, input: Record<string, unknown>, title: string | undefined): string {
+  const command = typeof input.command === "string" ? input.command : undefined;
+  const safe = (value: string): string => value
+    .replace(/\bBearer\s+[^\s'\"]+/gi, "Bearer [redacted]")
+    .replace(/((?:token|password|secret|api[-_ ]?key|authorization)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[redacted]");
+  const bounded = (value: string, max: number): string => {
+    if (value.length <= max) return value;
+    const marker = ` … [${value.length - max} chars omitted] … `;
+    const side = Math.floor((max - marker.length) / 2);
+    return `${value.slice(0, side)}${marker}${value.slice(-side)}`;
+  };
+  const safeInput = Object.entries(input)
+    .filter(([key, value]) => !/(?:secret|token|password|authorization|api.?key|content|text|prompt|old.?string|new.?string)/i.test(key) &&
+      (typeof value === "string" || typeof value === "number" || typeof value === "boolean"))
+    .map(([key, value]) => `${key}=${bounded(safe(String(value)), 400)}`)
+    .join("; ");
+  const operation = command ? `Command: ${command}` : `Action: ${toolName}${safeInput ? ` (${safeInput})` : ""}`;
+  const base = safe(title || `Allow Claude to use ${toolName}?`);
+  const details = safe(operation);
+  return [bounded(base, 500), bounded(details, 1_200)].join("\n");
 }
 
 function effortFor(model: ModelInfo | undefined, requested: ReasoningEffort | undefined): ReasoningEffort | undefined {
@@ -229,12 +253,48 @@ export class ClaudeCodeRuntime {
   }
 
   private validateConfig(config: ClaudeCodeConfig): void {
-    if (config.nativeTools !== undefined) {
-      if (!Array.isArray(config.nativeTools) || config.nativeTools.some((name) => typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name))) {
-        throw new ClaudeCodeError("invalid_request", "nativeTools must contain valid Claude Code tool names.");
+    for (const key of ["allowBackgroundTasks", "showDiscoveredSkills"] as const) {
+      if (config[key] !== undefined && typeof config[key] !== "boolean") {
+        throw new ClaudeCodeError("invalid_request", `${key} must be a boolean.`);
       }
-      if (new Set(config.nativeTools).size !== config.nativeTools.length) throw new ClaudeCodeError("invalid_request", "nativeTools must not contain duplicates.");
     }
+    for (const [key, names] of [["nativeTools", config.nativeTools], ["disabledTools", config.disabledTools]] as const) {
+      if (names !== undefined) {
+        if (!Array.isArray(names) || names.some((name) => typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name))) {
+          throw new ClaudeCodeError("invalid_request", `${key} must contain valid Claude Code tool names.`);
+        }
+        if (new Set(names).size !== names.length) throw new ClaudeCodeError("invalid_request", `${key} must not contain duplicates.`);
+      }
+    }
+  }
+
+  private nativeToolNames(): string[] {
+    const configured = this.config.nativeTools ?? [...BUILTIN_TOOL_NAMES];
+    const disabled = new Set(this.config.disabledTools ?? []);
+    return configured.filter((name) => !disabled.has(name));
+  }
+
+  // Point Claude at skills alone. Loading the whole project or user settings
+  // would also opt into shell hooks, credentials and unrelated plugins.
+  private async skillPlugins(root: string, cwd: string, configDir: string): Promise<NonNullable<Options["plugins"]>> {
+    const plugins: NonNullable<Options["plugins"]> = [];
+    const user = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+    const sources = new Map([
+      [resolve(user, "skills"), "user-skills"],
+      [resolve(configDir, "skills"), "windline-skills"],
+      [resolve(cwd, ".claude", "skills"), "project-skills"],
+    ]);
+    for (const [source, name] of sources) {
+      const directory = await stat(source).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!directory?.isDirectory()) continue;
+      const path = join(root, name);
+      await mkdir(path, { mode: 0o700 });
+      await symlink(source, join(path, "skills"), "dir");
+      plugins.push({ type: "local", path });
+    }
+    return plugins;
   }
 
   private async ensureRuntimeDirectories(dataDir: string): Promise<void> {
@@ -328,8 +388,8 @@ export class ClaudeCodeRuntime {
       supportsStructuredOutput: true,
       supportsImages: true,
       canDisableNativeTools: true,
-      nativeToolsDisabled: true,
-      unmediatedNativeTools: (this.config.nativeTools ?? []).map((name) => ({ name, canDisable: true, enabledByDefault: false })),
+      nativeToolsDisabled: this.nativeToolNames().length === 0,
+      unmediatedNativeTools: this.nativeToolNames().map((name) => ({ name, canDisable: true, enabledByDefault: false })),
       triggersOwnCompaction: false,
       exposesCompactionBoundary: false,
     };
@@ -385,7 +445,7 @@ export class ClaudeCodeRuntime {
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools === true) {
-        if (!this.config.nativeTools?.length) throw new ClaudeCodeError("permission_denied", "No Claude Code native tools are enabled by provider configuration.");
+        if (!this.nativeToolNames().length) throw new ClaudeCodeError("permission_denied", "No Claude Code native tools are enabled by provider configuration.");
         this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
       }
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
@@ -452,6 +512,7 @@ export class ClaudeCodeRuntime {
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) controller.abort();
     let prepared: PreparedTurn | undefined;
+    let skillRoot: string | undefined;
     try {
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const cwd = req.workspaceDir ? resolve(req.workspaceDir) : join(this.context!.dataDir, "scratch", "home");
@@ -466,12 +527,16 @@ export class ClaudeCodeRuntime {
       const effortUsed = effortFor(model, req.effort);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const systemPromptMode = this.config.systemPromptMode ?? "custom";
+      const nativeTools = req.allowNativeTools && options.requestApproval ? this.nativeToolNames() : [];
+      const showSkills = this.config.showDiscoveredSkills === true && nativeTools.includes("Skill");
+      const background = nativeTools.length > 0 && this.config.allowBackgroundTasks !== false;
       const prepareArgs = {
         dataDir: this.context!.dataDir,
         cwd,
         contextWindow: model?.contextWindow,
         systemPromptMode,
         authKey: auth.fingerprint,
+        nativeConfig: { nativeTools, showSkills, background },
         req,
         opts: options,
         config: {
@@ -483,6 +548,16 @@ export class ClaudeCodeRuntime {
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const outputValidator = req.outputSchema ? compileSchema(req.outputSchema) : undefined;
       const queryOptions = await this.baseOptions(auth, this.context!.dataDir, cwd, controller, req, effortUsed, model);
+      queryOptions.env = {
+        ...queryOptions.env,
+        ENABLE_TOOL_SEARCH: nativeTools.includes("ToolSearch") ? "true" : "false",
+        CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: background ? "0" : "1",
+      };
+      if (showSkills) {
+        skillRoot = await mkdtemp(join(this.scratchDir!, "skills-"));
+        queryOptions.plugins = await this.skillPlugins(skillRoot, cwd, auth.configDir);
+        queryOptions.skills = "all";
+      }
       let attempt = this.attemptFromPrepared(prepared);
       let attemptResult: AttemptResult;
       const resumeProgress = { hasOutputOrToolCall: false };
@@ -507,6 +582,7 @@ export class ClaudeCodeRuntime {
       options.signal?.removeEventListener("abort", abort);
       this.activeControllers.delete(controller);
       if (prepared) await prepared.close().catch(() => undefined);
+      if (skillRoot) await rm(skillRoot, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
@@ -531,19 +607,74 @@ export class ClaudeCodeRuntime {
     modelInfo: ModelInfo | undefined,
   ): Promise<AttemptResult> {
     if (signal.aborted) return { result: { reason: "cancelled", text: "" } };
-    const allowedNativeTools = req.allowNativeTools === true ? this.config.nativeTools ?? [] : [];
+    const requestApproval = runOptions.requestApproval;
+    const eligibleNativeTools = req.allowNativeTools === true ? this.nativeToolNames() : [];
+    const allowedNativeTools = requestApproval ? eligibleNativeTools : [];
     const emit = (event: InferenceStreamEvent) => {
       if (["text_delta", "reasoning_delta", "tool_call_start", "tool_call_end"].includes(event.type)) progress.hasOutputOrToolCall = true;
       runOptions.onEvent?.(event);
     };
     const server = makeToolServer(runOptions.tools, emit, signal, toolSpecs);
+    const canUseTool: Options["canUseTool"] = requestApproval
+      ? async (toolName, input, permission) => {
+          // The Windline MCP bridge has its own authorization path. Never route
+          // it through native approval; the bridge authorizes its execution.
+          if (toolName.startsWith("mcp__windline__") || toolName === "StructuredOutput") {
+            const isWindlineSdkTool = toolName.startsWith("mcp__windline__") &&
+              permission.mcpServer?.source === "sdk" && permission.mcpServer.name === "windline";
+            return isWindlineSdkTool
+              ? { behavior: "allow", toolUseID: permission.toolUseID }
+              : { behavior: "deny", message: "This tool is not eligible for native approval.", toolUseID: permission.toolUseID };
+          }
+          if (!allowedNativeTools.includes(toolName) || permission.signal.aborted || signal.aborted) {
+            return { behavior: "deny", message: "Native tool approval was not granted.", toolUseID: permission.toolUseID };
+          }
+          const prompt = approvalPrompt(toolName, input, permission.title);
+          try {
+            const approved = await requestApproval({
+              prompt,
+              toolCallId: permission.toolUseID,
+              metadata: {
+                toolName,
+                ...(permission.description ? { description: permission.description } : {}),
+                ...(permission.decisionReason ? { decisionReason: permission.decisionReason } : {}),
+              },
+            }, permission.signal);
+            return approved === true && !permission.signal.aborted && !signal.aborted
+              ? { behavior: "allow", toolUseID: permission.toolUseID }
+              : { behavior: "deny", message: "Native tool approval was not granted.", toolUseID: permission.toolUseID };
+          } catch {
+            return { behavior: "deny", message: "Native tool approval could not be completed.", toolUseID: permission.toolUseID };
+          }
+        }
+      : undefined;
     const queryOptions: Options = {
       ...baseOptions,
       ...(attempt.resume ? { resume: attempt.resume } : {}),
       ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(server ? { mcpServers: { windline: server } } : {}),
       tools: allowedNativeTools,
-      allowedTools: [...windlineToolNames(toolSpecs), ...allowedNativeTools],
+      allowedTools: windlineToolNames(toolSpecs),
+      ...(!requestApproval && eligibleNativeTools.length ? { disallowedTools: eligibleNativeTools } : {}),
+      ...(requestApproval ? {
+        permissionPrompts: "host" as const,
+        hooks: {
+          PreToolUse: [{
+            onFailure: "block" as const,
+            hooks: [async (hookInput: { hook_event_name?: string; tool_name?: string }) => {
+              if (hookInput.hook_event_name !== "PreToolUse" || !allowedNativeTools.includes(hookInput.tool_name ?? "")) return {};
+              return {
+                hookSpecificOutput: {
+                  hookEventName: "PreToolUse" as const,
+                  permissionDecision: "ask" as const,
+                  permissionDecisionReason: "Windline requires approval for each native tool call.",
+                },
+              };
+            }],
+          }],
+        },
+      } : {}),
+      ...(canUseTool ? { canUseTool } : {}),
     };
     const query = this.trackQuery({ prompt: requestMessage(attempt.content), options: queryOptions });
     const textParts: string[] = [];
@@ -778,7 +909,6 @@ export class ClaudeCodeRuntime {
       XDG_CACHE_HOME: join(scratchDir, "xdg-cache"),
       XDG_DATA_HOME: join(scratchDir, "xdg-data"),
     });
-    const nativeToolsAllowed = req?.allowNativeTools === true ? this.config.nativeTools ?? [] : [];
     const options: Options = {
       ...(controller ? { abortController: controller } : {}),
       cwd,
@@ -790,8 +920,8 @@ export class ClaudeCodeRuntime {
       enableFileCheckpointing: false,
       permissionMode: "default",
       permissionPrompts: "none",
-      tools: nativeToolsAllowed,
-      allowedTools: [...nativeToolsAllowed],
+      tools: [],
+      allowedTools: [],
       systemPrompt: this.config.systemPromptMode === "claude_code"
         ? { type: "preset", preset: "claude_code", append: req?.systemPrompt ?? "", snapshot: false }
         : { type: "custom", prompt: req?.systemPrompt ?? "", snapshot: false },

@@ -180,6 +180,7 @@ export function compatibilityKey(args: {
   systemPromptHash: string;
   tools: unknown;
   allowNativeTools: boolean;
+  nativeConfig?: { nativeTools: string[]; showSkills: boolean; background: boolean };
 }): string {
   return hash(stableJson({
     provider: CLAUDE_PROVIDER,
@@ -189,6 +190,7 @@ export function compatibilityKey(args: {
     systemPromptHash: args.systemPromptHash,
     tools: args.tools,
     allowNativeTools: args.allowNativeTools,
+    ...(args.nativeConfig ? { nativeConfig: args.nativeConfig } : {}),
   }));
 }
 
