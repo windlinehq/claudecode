@@ -1,0 +1,27 @@
+{
+  "name": "windline-claudecode",
+  "shortname": "claudecode",
+  "entry": "src/index.ts",
+  "provides": ["inference@1"],
+  "want": ["secret@1"],
+  "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "claudePath": { "type": "string", "minLength": 1 },
+      "oauthTokenEnv": { "type": "string", "minLength": 1 },
+      "apiKeyEnv": { "type": "string", "minLength": 1 },
+      "apiKeySecret": { "type": "string", "minLength": 1 },
+      "apiKey": { "type": "string", "minLength": 1 },
+      "baseUrl": { "type": "string", "minLength": 1 },
+      "nativeTools": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "minLength": 1 }
+      },
+      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
+      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 }
+    },
+    "additionalProperties": false
+  }
+}
