@@ -272,6 +272,15 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
     }
     expect(JSON.parse(statusOutput.join("\n"))).toMatchObject({ configured: true, source: "api-key", baseUrlConfigured: true });
 
+    const modelOutput: string[] = [];
+    console.log = (...values: unknown[]) => { modelOutput.push(values.map(String).join(" ")); };
+    try {
+      expect(await core.runPlugin("windline-claudecode", ["models", "--json"])).toBe(0);
+    } finally {
+      console.log = originalLog;
+    }
+    expect(JSON.parse(modelOutput.join("\n"))).toContainEqual(expect.objectContaining({ id: "claude-haiku-5-5" }));
+
     expect(await core.runPlugin("integration-driver", ["tools", env.driverOutput, env.root])).toBe(0);
     const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
       capabilities: { canDisableNativeTools: boolean; nativeToolsDisabled: boolean; unmediatedNativeTools: unknown[] };
@@ -286,6 +295,7 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
       unmediatedNativeTools: [],
     });
     expect(output.models).toContainEqual(expect.objectContaining({ id: "claude-haiku-5-5" }));
+    expect(output.result).toMatchObject({ reason: "stop", text: "mock tool completed" });
     expect(output.calls).toHaveLength(1);
     expect(output.calls[0]).toMatchObject({ name: "echo", input: { value: "from mock API" } });
     expect(output.events.some((event) => event.type === "tool_call_start" && event.mediation === "windline")).toBe(true);
@@ -307,6 +317,7 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
     expect(toolRequest).toBeDefined();
     const toolNames = (toolRequest?.body.tools as { name?: string }[] | undefined)?.map(({ name }) => name);
     expect(toolNames).toEqual(["mcp__windline__echo"]);
+    expect(api.requests.some((request) => JSON.stringify(request.body.messages).includes('"type":"tool_result"'))).toBe(true);
   } finally {
     await core.stop();
     await api.close();
@@ -352,6 +363,10 @@ it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same 
     const transcript = await readFile(jsonl[0]!, "utf8");
     expect(transcript).toContain("windline-history-sentinel-7f4c");
     expect(api.requests.length).toBe(2);
+    for (const request of api.requests) {
+      const messages = JSON.stringify(request.body.messages);
+      expect(messages.split("windline-history-sentinel-7f4c").length - 1).toBe(1);
+    }
     expect(api.requests[0]?.body.model).toBe("claude-haiku-5-5");
   } finally {
     await core.stop();
@@ -394,4 +409,4 @@ it.skipIf(!claudePath)("Agent CLI sends and resumes a session in separate Core p
   } finally {
     await api.close();
   }
-});
+}, 20_000);
