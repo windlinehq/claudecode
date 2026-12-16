@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import Ajv2020 from "ajv/dist/2020.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { InferenceStreamEvent, InferenceToolBridge, InferenceToolSpec, ToolResult } from "@windline/sdk";
-import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
-import { z } from "zod/v4";
+import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeCodeError } from "./errors.js";
 
 type JsonSchema = Record<string, unknown>;
@@ -12,106 +12,6 @@ type Validator = (value: unknown) => boolean;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function resolveRef(ref: string, root: JsonSchema): JsonSchema | undefined {
-  if (!ref.startsWith("#/")) return undefined;
-  let value: unknown = root;
-  for (const segment of ref.slice(2).split("/")) {
-    const key = segment.replace(/~1/g, "/").replace(/~0/g, "~");
-    if (!isObject(value) || !Object.hasOwn(value, key)) return undefined;
-    value = value[key];
-  }
-  return isObject(value) ? value : undefined;
-}
-
-function schemaToZod(schema: JsonSchema, root: JsonSchema, depth = 0): z.ZodType {
-  if (depth > 24) return z.unknown();
-  if (typeof schema.$ref === "string") {
-    const ref = resolveRef(schema.$ref, root);
-    return ref ? schemaToZod(ref, root, depth + 1) : z.unknown();
-  }
-  for (const keyword of ["anyOf", "oneOf"] as const) {
-    const variants = schema[keyword];
-    if (Array.isArray(variants) && variants.every(isObject) && variants.length > 0) {
-      const mapped = variants.map((variant) => schemaToZod(variant, root, depth + 1));
-      if (mapped.length === 1) return mapped[0]!;
-      return z.union(mapped as [z.ZodType, z.ZodType, ...z.ZodType[]]);
-    }
-  }
-  if (Array.isArray(schema.allOf) && schema.allOf.every(isObject)) {
-    const mapped = schema.allOf.map((part) => schemaToZod(part, root, depth + 1));
-    if (mapped.length > 0) return z.intersection(mapped[0]!, mapped[1] ?? z.unknown());
-  }
-
-  if (Object.hasOwn(schema, "const")) return z.literal(schema.const as never);
-  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
-    const values = schema.enum;
-    if (values.every((value) => typeof value === "string")) return z.enum(values as [string, ...string[]]);
-    const choices = values.map((value) => z.literal(value as never));
-    if (choices.length === 1) return choices[0]!;
-    return z.union(choices as unknown as [z.ZodType, z.ZodType, ...z.ZodType[]]);
-  }
-
-  const types = Array.isArray(schema.type) ? schema.type.filter((value): value is string => typeof value === "string") : [];
-  const type = typeof schema.type === "string" ? schema.type : types.length === 1 ? types[0] : undefined;
-  if (type === "object" || isObject(schema.properties)) {
-    const properties = isObject(schema.properties) ? schema.properties : {};
-    const required = new Set(Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === "string") : []);
-    const shape: Record<string, z.ZodType> = {};
-    for (const [key, value] of Object.entries(properties)) {
-      if (!isObject(value)) continue;
-      const field = schemaToZod(value, root, depth + 1);
-      shape[key] = required.has(key) ? field : field.optional();
-    }
-    const object = z.object(shape);
-    return schema.additionalProperties === false ? object.strict() : object.passthrough();
-  }
-  if (type === "array") {
-    const items = isObject(schema.items) ? schemaToZod(schema.items, root, depth + 1) : z.unknown();
-    let array = z.array(items);
-    if (typeof schema.minItems === "number") array = array.min(schema.minItems);
-    if (typeof schema.maxItems === "number") array = array.max(schema.maxItems);
-    return array;
-  }
-  if (type === "string") {
-    let string = z.string();
-    if (typeof schema.minLength === "number") string = string.min(schema.minLength);
-    if (typeof schema.maxLength === "number") string = string.max(schema.maxLength);
-    if (typeof schema.pattern === "string") {
-      try { string = string.regex(new RegExp(schema.pattern)); } catch { /* Ajv rejects the invalid schema below. */ }
-    }
-    return string;
-  }
-  if (type === "integer" || type === "number") {
-    let number = z.number();
-    if (type === "integer") number = number.int();
-    if (typeof schema.minimum === "number") number = number.min(schema.minimum);
-    if (typeof schema.maximum === "number") number = number.max(schema.maximum);
-    if (typeof schema.exclusiveMinimum === "number") number = number.gt(schema.exclusiveMinimum);
-    if (typeof schema.exclusiveMaximum === "number") number = number.lt(schema.exclusiveMaximum);
-    return number;
-  }
-  if (type === "boolean") return z.boolean();
-  if (type === "null") return z.null();
-  if (types.length > 1) {
-    const mapped = types.map((item) => schemaToZod({ ...schema, type: item }, root, depth + 1));
-    if (mapped.length === 1) return mapped[0]!;
-    return z.union(mapped as [z.ZodType, z.ZodType, ...z.ZodType[]]);
-  }
-  return z.unknown();
-}
-
-function inputShape(schema: JsonSchema): z.ZodRawShape {
-  const properties = isObject(schema.properties) ? schema.properties : {};
-  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === "string") : []);
-  const shape: Record<string, z.ZodType> = {};
-  for (const [name, propertySchema] of Object.entries(properties)) {
-    if (!isObject(propertySchema)) continue;
-    const property = schemaToZod(propertySchema, schema);
-    shape[name] = required.has(name) ? property : property.optional();
-  }
-  return shape;
 }
 
 function compileValidator(schema: JsonSchema): Validator {
@@ -158,6 +58,42 @@ function safeEvent(callback: EventCallback | undefined, event: InferenceStreamEv
   try { callback?.(event); } catch { /* Consumer callbacks must not interrupt the harness protocol. */ }
 }
 
+function cancelledResult(): ToolResult {
+  return {
+    content: [{ type: "text", text: "The inference turn was cancelled." }],
+    isError: true,
+    errorCode: "TOOL_RUN_CANCELLED",
+    cancelled: true,
+  };
+}
+
+async function callUntilCancelled(
+  bridge: InferenceToolBridge,
+  callId: string,
+  name: string,
+  input: unknown,
+  signal: AbortSignal,
+): Promise<ToolResult> {
+  if (signal.aborted) return cancelledResult();
+
+  let onAbort: (() => void) | undefined;
+  const cancelled = new Promise<ToolResult>((resolve) => {
+    onAbort = () => resolve(cancelledResult());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    const call = Promise.resolve().then(() => bridge.call(callId, name, input, signal));
+    return await Promise.race([call, cancelled]);
+  } catch {
+    return signal.aborted
+      ? cancelledResult()
+      : { content: [{ type: "text", text: "Tool execution failed." }], isError: true, errorCode: "TOOL_EXECUTION_ERROR" };
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export function makeToolServer(
   bridge: InferenceToolBridge | undefined,
   callback: EventCallback | undefined,
@@ -168,39 +104,51 @@ export function makeToolServer(
   const specs = providedSpecs ?? bridge.list();
   if (!specs.length) return undefined;
 
-  const names = new Set<string>();
-  const usedCallIds = new Set<string>();
-  const tools = specs.map((spec) => {
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(spec.name) || names.has(spec.name)) {
+  const byName = new Map<string, { spec: InferenceToolSpec; validator: Validator }>();
+  for (const spec of specs) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(spec.name) || byName.has(spec.name)) {
       throw new ClaudeCodeError("invalid_request", "Windline tool names must be unique and use letters, digits, underscores, or hyphens.");
     }
-    names.add(spec.name);
     if (!isObject(spec.inputSchema)) throw new ClaudeCodeError("invalid_request", `Tool ${spec.name} must have an object JSON Schema.`);
-    const validator = compileValidator(spec.inputSchema);
-    return tool(spec.name, spec.description, inputShape(spec.inputSchema), async (args, extra) => {
-      const callId = callIdFrom(extra, usedCallIds);
-      const input = args as unknown;
-      safeEvent(callback, { type: "tool_call_start", callId, name: spec.name, input, mediation: "windline" });
-      let result: ToolResult;
-      if (!validator(input)) {
-        result = { content: [{ type: "text", text: "Tool arguments do not match the declared schema." }], isError: true, errorCode: "TOOL_INVALID_INPUT" };
-      } else if (signal.aborted) {
-        result = { content: [{ type: "text", text: "The inference turn was cancelled." }], isError: true, errorCode: "TOOL_RUN_CANCELLED", cancelled: true };
-      } else {
-        try {
-          result = await bridge.call(callId, spec.name, input, signal);
-        } catch {
-          result = signal.aborted
-            ? { content: [{ type: "text", text: "The inference turn was cancelled." }], isError: true, errorCode: "TOOL_RUN_CANCELLED", cancelled: true }
-            : { content: [{ type: "text", text: "Tool execution failed." }], isError: true, errorCode: "TOOL_EXECUTION_ERROR" };
-        }
-      }
-      safeEvent(callback, { type: "tool_call_end", callId, name: spec.name, mediation: "windline", result });
-      return toMcpResult(result);
-    }, { alwaysLoad: true });
+    byName.set(spec.name, { spec, validator: compileValidator(spec.inputSchema) });
+  }
+
+  // Keep the SDK's supported in-process MCP config and server instance, while
+  // registering raw handlers so JSON Schema never passes through a Zod shape.
+  const server = createSdkMcpServer({ name: "windline", version: "0.1.0" });
+  server.instance.server.registerCapabilities({ tools: { listChanged: false } });
+  server.instance.server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: specs.map((spec) => ({
+      name: spec.name,
+      description: spec.description,
+      inputSchema: spec.inputSchema,
+      _meta: { "anthropic/alwaysLoad": true },
+    })),
+  }));
+
+  const usedCallIds = new Set<string>();
+  server.instance.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const registration = byName.get(request.params.name);
+    if (!registration) return toMcpResult({ content: [{ type: "text", text: "Tool not found." }], isError: true, errorCode: "TOOL_NOT_FOUND" });
+
+    const { spec, validator } = registration;
+    const input: unknown = request.params.arguments ?? {};
+    const callId = callIdFrom(extra, usedCallIds);
+    safeEvent(callback, { type: "tool_call_start", callId, name: spec.name, input, mediation: "windline" });
+
+    let result: ToolResult;
+    if (!validator(input)) {
+      result = { content: [{ type: "text", text: "Tool arguments do not match the declared schema." }], isError: true, errorCode: "TOOL_INVALID_INPUT" };
+    } else {
+      const callSignal = extra.signal === signal ? signal : AbortSignal.any([signal, extra.signal]);
+      result = await callUntilCancelled(bridge, callId, spec.name, input, callSignal);
+    }
+
+    safeEvent(callback, { type: "tool_call_end", callId, name: spec.name, mediation: "windline", result });
+    return toMcpResult(result);
   });
 
-  return createSdkMcpServer({ name: "windline", version: "0.1.0", tools, alwaysLoad: true });
+  return server;
 }
 
 export function windlineToolNames(specs: readonly InferenceToolSpec[] | undefined): string[] {
