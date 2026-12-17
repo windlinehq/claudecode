@@ -103,42 +103,28 @@ When an explicit credential source is configured, the provider uses it and disab
 
 ## Run through the Agent CLI
 
-Core checks permissions at call time. The Agent CLI uses the Core `root` user for commands and the `plugin:windline-agent` principal for delegated Agent and inference calls. Attach the Agent principal to a service user and grant the Agent and provider permissions to that user and `root`:
+The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.
 
-Run this setup once for each Windline home from this repository root. Set `WINDLINE_HOME` to the home you intend to use, then paste this whole block into your terminal. It refuses to run if `WINDLINE_HOME` is unset and updates permissions only in that home. It does not change Claude account credentials.
+In a new home, create a dedicated Agent account once. Skip this step if the principal is already attached.
 
 ```sh
-WINDLINE_HOME="$WINDLINE_HOME" bun - <<'TS'
-import { startCore } from "@windline/core";
-
-const home = process.env.WINDLINE_HOME;
-if (!home) throw new Error("Set WINDLINE_HOME to the intended Windline home first.");
-
-const core = await startCore({ home });
-try {
-  const serviceId = "windline-agent-service";
-  const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
-  core.permissions.attachPrincipal("plugin:windline-agent", service.id);
-  const grants = [
-    "agent.projects.read",
-    "agent.projects.write",
-    "agent.sessions.create",
-    "agent.sessions.*",
-    "inference.models.read",
-    "inference.run",
-    "inference.providers.windline-claudecode.run",
-    // Include this grant for native tools.
-    // "inference.native_tools.use",
-  ];
-  for (const permission of grants) {
-    core.permissions.grantUserPermission(service.id, permission);
-    core.permissions.grantUserPermission("root", permission);
-  }
-} finally {
-  await core.stop();
-}
-TS
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  bun ../core/bin/windline.ts user create windline-agent-service &&
+  bun ../core/bin/windline.ts principal attach plugin:windline-agent windline-agent-service
 ```
+
+Confirm the binding with `bun ../core/bin/windline.ts principal resolve plugin:windline-agent`. If it points to the intended service account, grant the permissions for this example.
+
+```sh
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  service="$(bun ../core/bin/windline.ts principal resolve plugin:windline-agent)" &&
+  bun ../core/bin/windline.ts permission grant "$service" \
+    agent.projects.read agent.projects.write agent.sessions.create 'agent.sessions.*' \
+    inference.models.read inference.run inference.providers.windline-claudecode.run &&
+  bun ../core/bin/windline.ts permission check "$service" inference.providers.windline-claudecode.run
+```
+
+For native tools, review the provider settings and grant `inference.native_tools.use` separately with `bun ../core/bin/windline.ts permission grant "$service" inference.native_tools.use`.
 
 Select the provider and model when creating a project or session:
 
