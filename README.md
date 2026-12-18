@@ -59,9 +59,17 @@ Claude Code's native automatic and idle compaction are disabled, and this provid
 
 ## Runtime settings
 
-The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active runs and model discovery continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-claudecode/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-claudecode.read` and `settings.providers.windline-claudecode.write`, delegated to this provider.
+The provider exposes three controls under **Runtime** in `settings@1`.
+
+- **Disable Claude Code Tools** applies to new requests. Active requests keep their current tools.
+- **Accept new inference runs** pauses or resumes new runs immediately. Model discovery stays available.
+- **Handoff history token cap** applies after saving. Clearing restores the startup value or the 16,000-token default.
+
+Overrides persist across restarts in `data/windline-claudecode/settings.json` with file mode `0600` and directory mode `0700`. The provider leaves `config.toml` unchanged. Settings clients need delegated `settings.providers.windline-claudecode.read` and `settings.providers.windline-claudecode.write` permissions.
 
 ## Native tools and skills
+
+Turn on **Disable Claude Code Tools** to hide built-ins, including Claude's own `ToolSearch`, while keeping Windline tools available. Turning it off or clearing it restores the configured allowlist and exclusions. If configuration excludes every native tool, the switch stays on and is read-only.
 
 Merge the relevant settings into the existing sections in `$WINDLINE_HOME/config.toml`.
 

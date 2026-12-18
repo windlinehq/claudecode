@@ -208,6 +208,7 @@ export class ClaudeCodeRuntime {
   private config: ClaudeCodeConfig = {};
   private handoffTokenCapOverride?: number;
   private acceptingRuns = true;
+  private disableClaudeCodeToolsOverride?: boolean;
   private closed = false;
   private modelCache?: { loadedAt: number; authKey: string; models: ModelInfo[] };
   private readonly activeQueries = new Set<Query>();
@@ -228,16 +229,19 @@ export class ClaudeCodeRuntime {
     await this.ensureRuntimeDirectories(context.dataDir);
   }
 
-  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+  settingsValues() {
+    const disableClaudeCodeToolsDefault = this.configuredNativeTools().length === 0;
     return {
       handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? 16_000,
       handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
       enabled: this.acceptingRuns,
+      disableClaudeCodeTools: this.disableClaudeCodeToolsOverride === true || disableClaudeCodeToolsDefault,
+      disableClaudeCodeToolsDefault,
     };
   }
 
   applySettings(patch: SettingsPatch): void {
-    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "disableClaudeCodeTools")) {
       throw new TypeError("Unsupported runtime setting.");
     }
     if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
@@ -246,6 +250,11 @@ export class ClaudeCodeRuntime {
     }
     if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
       throw new TypeError("Invalid enabled setting.");
+    }
+    if (Object.hasOwn(patch, "disableClaudeCodeTools")) {
+      const value = patch.disableClaudeCodeTools;
+      if (value !== undefined && typeof value !== "boolean") throw new TypeError("Invalid native tool setting.");
+      this.disableClaudeCodeToolsOverride = value;
     }
     if (Object.hasOwn(patch, "handoffTokenCap")) {
       this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
@@ -303,6 +312,10 @@ export class ClaudeCodeRuntime {
   }
 
   private nativeToolNames(): string[] {
+    return this.disableClaudeCodeToolsOverride ? [] : this.configuredNativeTools();
+  }
+
+  private configuredNativeTools(): string[] {
     const configured = this.config.nativeTools ?? [...BUILTIN_TOOL_NAMES];
     const disabled = new Set(this.config.disabledTools ?? []);
     return configured.filter((name) => !disabled.has(name));
@@ -484,11 +497,12 @@ export class ClaudeCodeRuntime {
         ? { ...eventOptions, tools: { list: () => toolSpecs, call: options.tools.call.bind(options.tools) } }
         : eventOptions;
       validateRequest(original, validatedOptions);
+      const eligibleNativeTools = original.allowNativeTools === true ? this.nativeToolNames() : [];
       await this.validateWorkspaceDir(original.workspaceDir);
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools === true) {
-        if (!this.nativeToolNames().length) throw new ClaudeCodeError("permission_denied", "No Claude Code native tools are enabled by provider configuration.");
+        if (!eligibleNativeTools.length) throw new ClaudeCodeError("permission_denied", "No Claude Code native tools are enabled by provider configuration.");
         this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
       }
       if (!this.acceptingRuns) throw new ClaudeCodeError("provider_unavailable", "New Claude Code inference runs are disabled in provider settings.");
@@ -519,7 +533,7 @@ export class ClaudeCodeRuntime {
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
           validateRequest(effective, validatedOptions);
-          result = await this.executeRun(effective, validatedOptions, toolSpecs);
+          result = await this.executeRun(effective, validatedOptions, toolSpecs, eligibleNativeTools);
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -549,7 +563,7 @@ export class ClaudeCodeRuntime {
     }
   }
 
-  private async executeRun(req: InferenceRunRequest, options: InferenceRunOptions, toolSpecs: readonly InferenceToolSpec[]): Promise<InferenceRunResult> {
+  private async executeRun(req: InferenceRunRequest, options: InferenceRunOptions, toolSpecs: readonly InferenceToolSpec[], eligibleNativeTools: string[]): Promise<InferenceRunResult> {
     const controller = new AbortController();
     this.activeControllers.add(controller);
     const abort = () => controller.abort();
@@ -571,7 +585,7 @@ export class ClaudeCodeRuntime {
       const effortUsed = effortFor(model, req.effort);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const systemPromptMode = this.config.systemPromptMode ?? "custom";
-      const nativeTools = req.allowNativeTools && options.requestApproval ? this.nativeToolNames() : [];
+      const nativeTools = options.requestApproval ? eligibleNativeTools : [];
       const showSkills = this.config.showDiscoveredSkills === true && nativeTools.includes("Skill");
       const background = nativeTools.length > 0 && this.config.allowBackgroundTasks !== false;
       const prepareArgs = {
@@ -607,7 +621,7 @@ export class ClaudeCodeRuntime {
       let attemptResult: AttemptResult;
       const resumeProgress = { hasOutputOrToolCall: false };
       try {
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, resumeProgress, toolSpecs, model);
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, eligibleNativeTools, options, controller.signal, effortUsed, outputValidator, resumeProgress, toolSpecs, model);
       } catch (error) {
         if (!attempt.resume || controller.signal.aborted || !isResumeFailure(error)) throw error;
         if (resumeProgress.hasOutputOrToolCall) {
@@ -616,7 +630,7 @@ export class ClaudeCodeRuntime {
         this.warn("Native session resume failed before output. Retrying with handoff history.");
         const fallback = await prepared.fallback();
         attempt = { content: fallback.content, ...(fallback.sessionId ? { sessionId: fallback.sessionId } : {}) };
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs, model);
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, eligibleNativeTools, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs, model);
       }
 
       if (attemptResult.result.reason === "stop" || attemptResult.result.reason === "length") {
@@ -644,6 +658,7 @@ export class ClaudeCodeRuntime {
     attempt: QueryAttempt,
     baseOptions: Options,
     req: InferenceRunRequest,
+    eligibleNativeTools: string[],
     runOptions: InferenceRunOptions,
     signal: AbortSignal,
     effortUsed: ReasoningEffort | undefined,
@@ -654,7 +669,6 @@ export class ClaudeCodeRuntime {
   ): Promise<AttemptResult> {
     if (signal.aborted) return { result: { reason: "cancelled", text: "" } };
     const requestApproval = runOptions.requestApproval;
-    const eligibleNativeTools = req.allowNativeTools === true ? this.nativeToolNames() : [];
     const allowedNativeTools = requestApproval ? eligibleNativeTools : [];
     const nativeApprovalIds = new Set<string>();
     const emit = (event: InferenceStreamEvent) => {

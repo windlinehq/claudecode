@@ -7,6 +7,7 @@ import type { SettingsPatch } from "@windline/sdk";
 export type RuntimeSettings = {
   handoffTokenCap?: number;
   enabled?: boolean;
+  disableClaudeCodeTools?: boolean;
 };
 
 const SETTINGS_FILE = "settings.json";
@@ -21,7 +22,7 @@ function parseSettings(value: unknown): RuntimeSettings {
     throw new Error("Runtime settings file is invalid.");
   }
   const stored = value.values;
-  if (Object.keys(stored).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+  if (Object.keys(stored).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "disableClaudeCodeTools")) {
     throw new Error("Runtime settings file is invalid.");
   }
   const result: RuntimeSettings = {};
@@ -31,6 +32,10 @@ function parseSettings(value: unknown): RuntimeSettings {
       throw new Error("Runtime settings file is invalid.");
     }
     result.handoffTokenCap = cap;
+  }
+  if (Object.hasOwn(stored, "disableClaudeCodeTools")) {
+    if (typeof stored.disableClaudeCodeTools !== "boolean") throw new Error("Runtime settings file is invalid.");
+    result.disableClaudeCodeTools = stored.disableClaudeCodeTools;
   }
   if (Object.hasOwn(stored, "enabled")) {
     if (typeof stored.enabled !== "boolean") throw new Error("Runtime settings file is invalid.");
@@ -64,10 +69,10 @@ export class RuntimeSettingsStore {
           if (value === undefined) delete next.handoffTokenCap;
           else if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1_024 && value <= 64_000) next.handoffTokenCap = value;
           else throw new TypeError("Invalid handoff token cap.");
-        } else if (key === "enabled") {
-          if (value === undefined) delete next.enabled;
-          else if (typeof value === "boolean") next.enabled = value;
-          else throw new TypeError("Invalid enabled setting.");
+        } else if (key === "enabled" || key === "disableClaudeCodeTools") {
+          if (value === undefined) delete next[key];
+          else if (typeof value === "boolean") next[key] = value;
+          else throw new TypeError("Invalid boolean setting.");
         } else {
           throw new TypeError(`Unsupported setting: ${key}.`);
         }

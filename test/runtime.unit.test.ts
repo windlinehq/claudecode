@@ -154,6 +154,35 @@ describe("Claude Code inference runtime", () => {
     await disabled.runtime.close();
   });
 
+  it("keeps the current Claude tool list through RunStart and hides it on the next request", async () => {
+    const { runtime, queries } = await makeRuntime(
+      { baseUrl: "http://localhost:43121", nativeTools: ["Read", "ToolSearch"] },
+      undefined, undefined, "hello", ["hello"], data => {
+        runtime.applySettings({ disableClaudeCodeTools: true });
+        return data;
+      },
+    );
+    const run = (allowNativeTools: boolean) => runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5", allowNativeTools,
+      messages: [{ id: "message", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }, {
+      requestApproval: async () => true,
+      tools: {
+        list: () => ["tool_search", "tool_call"].map(name => ({ name, description: name, inputSchema: { type: "object" } })),
+        call: async () => ({ content: [] }),
+      },
+    });
+    expect((await run(true)).reason).toBe("stop");
+    expect(queries.at(-1)?.tools).toEqual(["Read", "ToolSearch"]);
+    expect((await run(true)).error?.code).toBe("permission_denied");
+    expect((await run(false)).reason).toBe("stop");
+    expect(queries.at(-1)).toMatchObject({
+      tools: [], allowedTools: ["mcp__windline__tool_search", "mcp__windline__tool_call"],
+      env: { ENABLE_TOOL_SEARCH: "false" },
+    });
+    await runtime.close();
+  });
+
   it("does not expose native tools when requestApproval is missing", async () => {
     const { runtime, queries } = await makeRuntime({ baseUrl: "http://localhost:43121", nativeTools: ["Read"] });
     await runtime.scope().run({ caller: "unit-test" }, {
