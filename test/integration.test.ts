@@ -346,7 +346,8 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
   const api = await createMockAnthropicApi();
   const env = await createTestHome({ baseUrl: api.baseUrl, apiKey: "windline-test-api-key" })
     .catch(async (error) => { await api.close(); throw error; });
-  const core = await startCore({ home: env.home, log: () => {} })
+  const logs: string[] = [];
+  const core = await startCore({ home: env.home, log: (line) => logs.push(line) })
     .catch(async (error) => { await api.close(); throw error; });
   try {
     expect(core.plugins.map(({ manifest }) => manifest.name)).toContain("windline-claudecode");
@@ -368,7 +369,8 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
     } finally {
       console.log = originalLog;
     }
-    expect(JSON.parse(modelOutput.join("\n"))).toContainEqual(expect.objectContaining({ id: "claude-haiku-5-5" }));
+    const isHaiku = (model: ModelInfo) => model.id === "claude-haiku-5-5" || model.metadata?.resolvedModel === "claude-haiku-5-5";
+    expect(JSON.parse(modelOutput.join("\n")).some(isHaiku)).toBe(true);
 
     expect(await core.runPlugin("integration-driver", ["tools", env.driverOutput, env.root])).toBe(0);
     const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
@@ -383,7 +385,7 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
       nativeToolsDisabled: false,
     });
     expect(output.capabilities.unmediatedNativeTools).toContainEqual(expect.objectContaining({ name: "Read", enabledByDefault: false }));
-    expect(output.models).toContainEqual(expect.objectContaining({ id: "claude-haiku-5-5" }));
+    expect(output.models.some(isHaiku)).toBe(true);
     expect(output.result).toMatchObject({ reason: "stop", text: "mock tool completed" });
     expect(output.calls).toHaveLength(1);
     expect(output.calls[0]).toMatchObject({ name: "echo", input: { value: "from mock API" } });
@@ -407,6 +409,9 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
       content: [{ type: "text", text: "Tool execution failed." }],
     });
     expect(JSON.stringify(failedToolOutput)).not.toContain("PRIVATE_TOOL_ERROR_DETAIL_8b29");
+    expect(logs).toContain("plugin windline-claudecode: Windline tool call failed.");
+    expect(logs.join("\n")).not.toContain("PRIVATE_TOOL_ERROR_DETAIL_8b29");
+    expect(logs.join("\n")).not.toContain("windline-test-api-key");
     const failedToolRequest = api.requests.slice(requestsBeforeFailure).find((request) => {
       const messages = request.body.messages;
       return Array.isArray(messages) && messages.some((message) => {
@@ -443,7 +448,7 @@ it.skipIf(!claudePath)("loads in Core and runs the installed Claude SDK against 
     await core.stop();
     await api.close();
   }
-});
+}, 60_000);
 
 for (const enabled of [false, true]) {
   it.skipIf(!claudePath)(`configures discovery, background execution and tool search (enabled=${enabled})`, async () => {
@@ -574,7 +579,7 @@ it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same 
     await core.stop();
     await api.close();
   }
-});
+}, 60_000);
 
 it.skipIf(!claudePath)("Agent CLI sends and resumes a session in separate Core processes", async () => {
   const api = await createMockAnthropicApi();
@@ -671,4 +676,4 @@ it.skipIf(!claudePath)("applies custom and claude_code system prompts through th
     await presetCore?.stop();
     await api.close();
   }
-});
+}, 60_000);

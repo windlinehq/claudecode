@@ -154,6 +154,18 @@ describe("Claude Code inference runtime", () => {
     await disabled.runtime.close();
   });
 
+  it("does not expose native tools when requestApproval is missing", async () => {
+    const { runtime, queries } = await makeRuntime({ baseUrl: "http://localhost:43121", nativeTools: ["Read"] });
+    await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5",
+      allowNativeTools: true,
+      messages: [{ id: "message-no-approval", role: "user", parts: [{ type: "text", text: "read a file" }] }],
+    });
+
+    expect(queries[1]?.tools).toEqual([]);
+    await runtime.close();
+  });
+
   it("streams a validated response with isolated options, a concrete tool policy, and redacted events", async () => {
     const { runtime, queries, closeCounts, starts } = await makeRuntime({ baseUrl: "http://127.0.0.1:43121", nativeTools: ["Read"] });
     const events: Array<Record<string, unknown>> = [];
@@ -248,8 +260,14 @@ describe("Claude Code inference runtime", () => {
     expect(approvals).toEqual([{
       prompt: "Read /tmp/example.txt\nAction: Read (file_path=/tmp/example.txt)",
       toolCallId: "tool-read-1",
-      metadata: { toolName: "Read", description: "Read one file" },
+      metadata: { toolName: "Read", nativeTool: "Read", description: "Read one file" },
     }]);
+    expect((await canUseTool("Read", { file_path: "/tmp/replayed.txt" }, permission)).behavior).toBe("deny");
+    expect((await canUseTool("Read", [] as unknown as Record<string, unknown>, {
+      ...permission, toolUseID: "tool-read-malformed-input",
+    })).behavior).toBe("deny");
+    expect((await canUseTool("Read", {}, { ...permission, toolUseID: "" })).behavior).toBe("deny");
+    expect(approvals).toHaveLength(1);
     const commandApproval = await canUseTool("Read", { command: "curl -H 'Authorization: Bearer secret-value' https://example.test" }, {
       toolUseID: "tool-read-command",
       signal: new AbortController().signal,
@@ -599,6 +617,7 @@ describe("Claude Code inference runtime", () => {
       },
     });
     expect(firstResult.reason).toBe("stop");
+    expect(firstResult.usage).toMatchObject({ contextTokens: 120_000, contextWindow: 200_000 });
     const stored = await new SessionCache(dataDir).get("window-session");
     expect(stored?.contextWindow).toBe(200_000);
     await firstRuntime.close();
@@ -949,7 +968,11 @@ describe("Claude Code inference runtime", () => {
       } as unknown as Query;
     };
     const runtime = new ClaudeCodeRuntime(factory);
-    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts));
+    const logs: string[] = [];
+    await runtime.open({
+      ...fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts),
+      log: (line) => logs.push(line),
+    });
     const result = await runtime.scope().run({ caller: "unit-test" }, {
       model: "claude-haiku-5-5",
       messages: [{ id: "message-5", role: "user", parts: [{ type: "text", text: "hello" }] }],
@@ -960,6 +983,7 @@ describe("Claude Code inference runtime", () => {
     expect(result.error?.code).toBe("permission_denied");
     expect(result.error?.message).not.toContain("sentinel");
     expect((failureMessages[2] as Record<string, unknown>).errors).toBeUndefined();
+    expect(logs).toEqual([expect.stringMatching(/^Inference failed code=permission_denied retryable=false elapsedMs=\d+$/)]);
     expect(JSON.stringify({ result, events })).not.toContain(gatewayBody);
     expect(JSON.stringify({ result, events })).not.toContain("PRIVATE_GATEWAY_SECRET_27ac");
     expect(starts).toHaveLength(1);

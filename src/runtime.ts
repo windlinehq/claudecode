@@ -32,7 +32,7 @@ import type {
   TokenUsage,
 } from "@windline/sdk";
 import type { PluginContext } from "@windline/sdk";
-import { inferencePermissions } from "@windline/sdk";
+import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import type { MessageParam } from "@anthropic-ai/sdk/resources";
 import { prepareTurn } from "./session.js";
 import { type AuthResolution, type ClaudeCodeConfig, minimalEnvironment, resolveAuth } from "./auth.js";
@@ -274,6 +274,10 @@ export class ClaudeCodeRuntime {
     if (this.activeQueries.size === 0) await this.cleanupScratch();
   }
 
+  private warn(message: string): void {
+    try { this.context?.log(message); } catch { /* Diagnostics must not interrupt a run. */ }
+  }
+
   scope(): InferenceScopeProvider {
     return {
       getCapabilities: (call) => this.getCapabilities(call),
@@ -443,6 +447,7 @@ export class ClaudeCodeRuntime {
 
   private async run(call: CallInfo, original: InferenceRunRequest, options: InferenceRunOptions = {}): Promise<InferenceRunResult> {
     const runId = original?.runId;
+    const started = performance.now();
     let finished = false;
     const publish = (event: InferenceStreamEvent): void => {
       if (!finished && !options.signal?.aborted && !this.closed) safeCallback(options.onEvent, event);
@@ -451,6 +456,14 @@ export class ClaudeCodeRuntime {
     const finish = (result: InferenceRunResult): InferenceRunResult => {
       if (finished) return result;
       finished = true;
+      if (result.reason === "error") {
+        const code = result.error?.code;
+        const category = typeof code === "string" && Object.hasOwn(INFERENCE_ERROR_CODES, code) ? code : "unknown";
+        // Only correlate Windline-generated UUIDs. Callers can supply arbitrary strings.
+        const id = runId;
+        const run = typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? ` run=${id}` : "";
+        this.warn(`Inference failed${run} code=${category} retryable=${result.error?.retryable === true} elapsedMs=${Math.round(performance.now() - started)}`);
+      }
       if (result.usage) safeCallback(options.onEvent, { type: "usage", usage: result.usage });
       safeCallback(options.onEvent, {
         type: "finish",
@@ -562,6 +575,7 @@ export class ClaudeCodeRuntime {
       const showSkills = this.config.showDiscoveredSkills === true && nativeTools.includes("Skill");
       const background = nativeTools.length > 0 && this.config.allowBackgroundTasks !== false;
       const prepareArgs = {
+        warn: (message: string) => this.warn(message),
         dataDir: this.context!.dataDir,
         cwd,
         contextWindow: model?.contextWindow,
@@ -599,6 +613,7 @@ export class ClaudeCodeRuntime {
         if (resumeProgress.hasOutputOrToolCall) {
           throw new ClaudeCodeError("provider_error", "The resumed Claude session failed after producing output; the request was not retried.", false, "resume_fallback_unsafe");
         }
+        this.warn("Native session resume failed before output. Retrying with handoff history.");
         const fallback = await prepared.fallback();
         attempt = { content: fallback.content, ...(fallback.sessionId ? { sessionId: fallback.sessionId } : {}) };
         attemptResult = await this.runAttempt(attempt, queryOptions, req, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs, model);
@@ -612,8 +627,8 @@ export class ClaudeCodeRuntime {
     } finally {
       options.signal?.removeEventListener("abort", abort);
       this.activeControllers.delete(controller);
-      if (prepared) await prepared.close().catch(() => undefined);
-      if (skillRoot) await rm(skillRoot, { recursive: true, force: true }).catch(() => undefined);
+      if (prepared) await prepared.close().catch(() => this.warn("Session cleanup failed."));
+      if (skillRoot) await rm(skillRoot, { recursive: true, force: true }).catch(() => this.warn("Skill directory cleanup failed."));
     }
   }
 
@@ -641,13 +656,23 @@ export class ClaudeCodeRuntime {
     const requestApproval = runOptions.requestApproval;
     const eligibleNativeTools = req.allowNativeTools === true ? this.nativeToolNames() : [];
     const allowedNativeTools = requestApproval ? eligibleNativeTools : [];
+    const nativeApprovalIds = new Set<string>();
     const emit = (event: InferenceStreamEvent) => {
       if (["text_delta", "reasoning_delta", "tool_call_start", "tool_call_end"].includes(event.type)) progress.hasOutputOrToolCall = true;
+      if (event.type === "tool_call_end" && event.mediation === "windline" && event.result.isError && !event.result.cancelled) {
+        this.warn("Windline tool call failed.");
+      }
       runOptions.onEvent?.(event);
     };
     const server = makeToolServer(runOptions.tools, emit, signal, toolSpecs);
     const canUseTool: Options["canUseTool"] = requestApproval
       ? async (toolName, input, permission) => {
+          const toolUseID = typeof permission?.toolUseID === "string" ? permission.toolUseID : "";
+          if (typeof toolName !== "string" || !toolName.trim() || !isObject(input) || !isObject(permission) ||
+            !toolUseID.trim() || !permission.signal || typeof permission.signal.aborted !== "boolean" ||
+            typeof permission.signal.addEventListener !== "function" || typeof permission.signal.removeEventListener !== "function") {
+            return { behavior: "deny", message: "Native tool approval was not granted.", toolUseID };
+          }
           // The Windline MCP bridge has its own authorization path. Never route
           // it through native approval; the bridge authorizes its execution.
           if (toolName.startsWith("mcp__windline__") || toolName === "StructuredOutput") {
@@ -657,25 +682,30 @@ export class ClaudeCodeRuntime {
               ? { behavior: "allow", toolUseID: permission.toolUseID }
               : { behavior: "deny", message: "This tool is not eligible for native approval.", toolUseID: permission.toolUseID };
           }
-          if (!allowedNativeTools.includes(toolName) || permission.signal.aborted || signal.aborted) {
-            return { behavior: "deny", message: "Native tool approval was not granted.", toolUseID: permission.toolUseID };
+          if (!allowedNativeTools.includes(toolName) || permission.signal.aborted || signal.aborted ||
+            nativeApprovalIds.has(toolUseID)) {
+            return { behavior: "deny", message: "Native tool approval was not granted.", toolUseID };
           }
+          // SDK permission prompts are one-shot. Reserving the ID before the
+          // callback also rejects concurrent duplicates and stale replays.
+          nativeApprovalIds.add(toolUseID);
           const prompt = approvalPrompt(toolName, input, permission.title);
           try {
             const approved = await requestApproval({
               prompt,
-              toolCallId: permission.toolUseID,
+              toolCallId: toolUseID,
               metadata: {
                 toolName,
+                nativeTool: toolName,
                 ...(permission.description ? { description: permission.description } : {}),
                 ...(permission.decisionReason ? { decisionReason: permission.decisionReason } : {}),
               },
             }, permission.signal);
             return approved === true && !permission.signal.aborted && !signal.aborted
-              ? { behavior: "allow", toolUseID: permission.toolUseID }
-              : { behavior: "deny", message: "Native tool approval was not granted.", toolUseID: permission.toolUseID };
+              ? { behavior: "allow", toolUseID }
+              : { behavior: "deny", message: "Native tool approval was not granted.", toolUseID };
           } catch {
-            return { behavior: "deny", message: "Native tool approval could not be completed.", toolUseID: permission.toolUseID };
+            return { behavior: "deny", message: "Native tool approval could not be completed.", toolUseID };
           }
         }
       : undefined;
@@ -758,7 +788,7 @@ export class ClaudeCodeRuntime {
       if (!signal.aborted && !sdkResult) throw error;
     } finally {
       this.removeQuery(query);
-      try { query.close(); } catch { /* Query cleanup must not replace the settled SDK result. */ }
+      try { query.close(); } catch { this.warn("SDK query cleanup failed."); }
     }
 
     const terminalReason = (sdkResult as unknown as Record<string, unknown> | undefined)?.terminal_reason;
@@ -815,7 +845,9 @@ export class ClaudeCodeRuntime {
 
     const streamedText = textParts.join("");
     const text = streamedText || (typeof sdkResult.result === "string" ? sdkResult.result : "");
+    const contextWindow = sdkContextWindow(sdkResult, req.model, modelInfo);
     const usage = sdkUsage(sdkResult, currentContextTokens);
+    if (usage && contextWindow !== undefined) usage.contextWindow = contextWindow;
     let structuredOutput: unknown;
     if (req.outputSchema !== undefined) {
       if (!Object.hasOwn(sdkResult, "structured_output") || sdkResult.structured_output === undefined || !outputValidator?.(sdkResult.structured_output)) {
@@ -844,7 +876,6 @@ export class ClaudeCodeRuntime {
       ...(structuredOutput === undefined ? {} : { structuredOutput }),
       ...(usage ? { usage } : {}),
     };
-    const contextWindow = sdkContextWindow(sdkResult, req.model, modelInfo);
     return {
       result,
       ...(nativeSessionId ? { nativeSessionId } : {}),

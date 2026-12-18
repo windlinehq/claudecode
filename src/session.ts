@@ -37,6 +37,7 @@ export type PreparedTurn = {
 };
 
 export type PrepareTurnArgs = {
+  warn?: (message: string) => void;
   dataDir: string;
   cwd: string;
   contextWindow?: number;
@@ -78,7 +79,8 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
   const releaseSessionLock = await acquireSessionLock(`${resolve(args.dataDir)}\u0000${handoff.sessionId}`, opts.signal);
   try {
     const cache = new SessionCache(args.dataDir, args.config?.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS);
-    await cache.prune().catch(() => undefined);
+    const invalidate = () => cache.delete(handoff.sessionId).catch(() => args.warn?.("Session cache invalidation failed."));
+    await cache.prune().catch(() => args.warn?.("Session cache pruning failed."));
 
     const systemPromptHash = hash([
       args.systemPromptMode ?? "custom",
@@ -103,7 +105,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
     const canUseCached = Boolean(baseRecord && nativeTranscriptExists && canResume(baseRecord, handoff, compatibility));
     const resumedRecord = canUseCached ? baseRecord : undefined;
     const contextWindow = isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow : args.contextWindow;
-    if (baseRecord && !nativeTranscriptExists) await cache.delete(handoff.sessionId).catch(() => undefined);
+    if (baseRecord && !nativeTranscriptExists) await invalidate();
     const historyToSend = resumedRecord
       ? missedHistory(resumedRecord, handoff, compatibility)
       : missedHistory(undefined, handoff);
@@ -137,8 +139,9 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
         activeResume = written.nativeSessionId;
         activeContent = content;
       } catch {
+        args.warn?.("Native transcript import failed. Including history in the prompt.");
         activeRecord = undefined;
-        const fresh = await makeFallbackPlan({ args, cache, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId: undefined });
+        const fresh = await makeFallbackPlan({ args, invalidate, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId: undefined });
         activeNativeId = fresh.sessionId;
         activeSessionId = fresh.sessionId;
         activeContent = fresh.content;
@@ -157,8 +160,8 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
         const removeNativeId = activeNativeId;
         activeRecord = undefined;
         activeResume = undefined;
-        await cache.delete(handoff.sessionId).catch(() => undefined);
-        const fresh = await makeFallbackPlan({ args, cache, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId });
+        await invalidate();
+        const fresh = await makeFallbackPlan({ args, invalidate, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId });
         activeNativeId = fresh.sessionId;
         activeSelected = fresh.selected;
         return { content: fresh.content, sessionId: fresh.sessionId };
@@ -169,7 +172,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
     const commit = async (nativeId: string, contextTokens?: number, reportedContextWindow?: number): Promise<void> => {
       if (committed || closed) return;
       if (typeof nativeId !== "string" || !nativeId || nativeId !== activeNativeId) {
-        await cache.delete(handoff.sessionId).catch(() => undefined);
+        await invalidate();
         committed = true;
         return;
       }
@@ -206,9 +209,10 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       try {
         await cache.set(handoff.sessionId, record);
       } catch {
+        args.warn?.("Session cache write failed. The next turn may need to rebuild history.");
         // Cache writes are an optimization. The transcript can be rebuilt from
         // the canonical handoff, so a write failure must not fail a completed run.
-        await cache.delete(handoff.sessionId).catch(() => undefined);
+        await invalidate();
       }
       committed = true;
     };
@@ -218,7 +222,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       closed = true;
       try {
         if (!committed) {
-          await cache.delete(handoff.sessionId).catch(() => undefined);
+          await invalidate();
           if (activeNativeId) await removeNativeSession(args.dataDir, activeNativeId);
         }
       } finally {
@@ -242,7 +246,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
 
 async function makeFallbackPlan(args: {
   args: PrepareTurnArgs;
-  cache: SessionCache;
+  invalidate: () => Promise<void>;
   content: ClaudeContent;
   cwd: string;
   tokenCap: number | undefined;
@@ -262,7 +266,7 @@ async function makeFallbackPlan(args: {
     systemPrompt: args.args.req.systemPrompt,
     toolSpecs: args.toolSpecs,
   });
-  await args.cache.delete(handoff.sessionId).catch(() => undefined);
+  await args.invalidate();
   return {
     content: prependHistory(args.content, selected.content),
     sessionId: randomUUID(),
