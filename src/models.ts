@@ -25,14 +25,28 @@ function staticHaiku(): ModelInfo {
   };
 }
 
+function modelLabel(model: ClaudeModelInfo, id: string): string {
+  const display = model.displayName?.trim();
+  for (const name of [model.resolvedModel, id, display]) {
+    const match = name?.match(/\b(?:claude[ -]([a-z]+)|(opus|sonnet|haiku|fable))[ -](\d{1,2})(?:[.-](\d{1,2}))?\b/i);
+    if (!match) continue;
+    const [, canonicalFamily, shortFamily, major, minor] = match;
+    const family = canonicalFamily ?? shortFamily;
+    const title = family!.charAt(0).toUpperCase() + family!.slice(1).toLowerCase();
+    const context = /\[1m\]|\(1m context\)/i.test([id, display, model.resolvedModel].join(" "));
+    return `Claude ${title} ${major}${minor ? "." + minor : ""}${context ? " (1M context)" : ""}`;
+  }
+  return display || id;
+}
+
 function normalizeModel(model: ClaudeModelInfo): ModelInfo | undefined {
   const id = typeof model.value === "string" ? model.value.trim() : "";
-  if (!id) return undefined;
+  if (!id || id.toLowerCase() === "default") return undefined;
   const efforts = (model.supportedEffortLevels ?? []).filter((effort): effort is ReasoningEffort => EFFORTS.includes(effort));
   return {
     provider: PROVIDER,
     id,
-    label: model.displayName || id,
+    label: modelLabel(model, id),
     ...(id === HAIKU_ID || model.resolvedModel === HAIKU_ID ? { contextWindow: 1_000_000 } : {}),
     supportsTools: true,
     supportsStreaming: true,
@@ -54,8 +68,7 @@ export function mapModels(models: readonly ClaudeModelInfo[]): ModelInfo[] {
     const row = normalizeModel(model);
     return row ? [row] : [];
   });
-  const ids = new Set(mapped.map((model) => model.id));
-  if (!ids.has(HAIKU_ID)) mapped.push(staticHaiku());
+  if (!mapped.some((model) => model.id === HAIKU_ID || model.metadata?.resolvedModel === HAIKU_ID)) mapped.push(staticHaiku());
   return mapped;
 }
 

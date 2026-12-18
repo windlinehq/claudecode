@@ -17,6 +17,24 @@ describe("Claude Code model catalog and errors", () => {
     expect(adaptive[0]?.metadata?.supportsAdaptiveThinking).toBe(true);
   });
 
+  it("labels SDK aliases with their current versions and hides default", () => {
+    const models = mapModels([
+      { value: "default", displayName: "Default", resolvedModel: "claude-opus-5-5" },
+      { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-5-5" },
+      { value: "fable", displayName: "Fable", resolvedModel: "claude-fable-5" },
+      { value: "sonnet[1m]", displayName: "Sonnet", resolvedModel: "claude-sonnet-6-20261201" },
+      { value: "haiku", displayName: "Haiku", resolvedModel: "claude-haiku-5-5" },
+      { value: "custom", displayName: "Custom" },
+    ] as never);
+    expect(models.map(({ id, label }) => [id, label])).toEqual([
+      ["opus", "Claude Opus 5.5"],
+      ["fable", "Claude Fable 5"],
+      ["sonnet[1m]", "Claude Sonnet 6 (1M context)"],
+      ["haiku", "Claude Haiku 5.5"],
+      ["custom", "Custom"],
+    ]);
+  });
+
   it("uses a closed, sanitized error mapping", () => {
     const error = errorForSdkFailure({ code: "rate_limit_error", status: 429, message: "api key=never-show-this" });
     expect(error.code).toBe("rate_limit");
