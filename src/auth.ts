@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, lstat, mkdir, readFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginContext } from "@windline/sdk";
 import { ClaudeCodeError } from "./errors.js";
@@ -216,6 +217,40 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   const stat = await lstat(path);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ClaudeCodeError("provider_unavailable", "Claude isolation directories must be real directories.");
   await chmod(path, 0o700);
+}
+
+export async function copyClaudeConfig(dataDir: string, source?: string, force = false): Promise<void> {
+  const from = source ?? join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
+  const contents = await readFile(from, "utf8");
+  try {
+    const parsed = JSON.parse(contents);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+  } catch {
+    throw new Error("Claude config must be a JSON object.");
+  }
+
+  const dir = join(dataDir, "sessions", "claude-home");
+  await ensurePrivateDirectory(dir);
+  const target = join(dir, ".claude.json");
+  if (force) {
+    const staging = await mkdtemp(join(dir, ".import-"));
+    try {
+      const file = join(staging, ".claude.json");
+      await writeFile(file, contents, { mode: 0o600 });
+      await rename(file, target);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+    return;
+  }
+  try {
+    await writeFile(target, contents, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error("The isolated .claude.json already exists. Use --force to replace it.");
+    }
+    throw error;
+  }
 }
 
 async function readAuthStatus(

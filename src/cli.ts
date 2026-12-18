@@ -1,3 +1,4 @@
+import { copyClaudeConfig } from "./auth.js";
 import type { ModelInfo, PluginContext } from "@windline/sdk";
 
 export interface CliActions {
@@ -7,14 +8,16 @@ export interface CliActions {
   models(): Promise<readonly ModelInfo[]>;
 }
 
-type CliCommand = "login" | "logout" | "status" | "models";
+type CliCommand = "login" | "logout" | "status" | "models" | "copy-config";
 
-const commands: readonly CliCommand[] = ["login", "logout", "status", "models"];
+const commands: readonly CliCommand[] = ["login", "logout", "status", "models", "copy-config"];
+const copyUsage = "windline plugin claudecode copy-config [--force] [source-path]";
 const usage = `Usage
   windline plugin claudecode login
   windline plugin claudecode logout [--json]
   windline plugin claudecode status [--json]
   windline plugin claudecode models [--json]
+  ${copyUsage}
   windline plugin claudecode --help`;
 
 function printHelp(command?: CliCommand): void {
@@ -22,6 +25,7 @@ function printHelp(command?: CliCommand): void {
   else if (command === "logout") console.log("Usage\n  windline plugin claudecode logout [--json]");
   else if (command === "status") console.log("Usage\n  windline plugin claudecode status [--json]");
   else if (command === "models") console.log("Usage\n  windline plugin claudecode models [--json]");
+  else if (command === "copy-config") console.log(`Usage\n  ${copyUsage}`);
   else console.log(usage);
 }
 
@@ -113,6 +117,23 @@ export function registerCli(
     if (!commands.includes(command as CliCommand)) {
       console.error(usage);
       return 2;
+    }
+
+    if (command === "copy-config") {
+      const force = rest.includes("--force");
+      const paths = rest.filter((arg) => arg !== "--force");
+      if (paths.length > 1 || paths[0]?.startsWith("-") || rest.length - paths.length > 1) {
+        console.error(copyUsage);
+        return 2;
+      }
+      try {
+        await copyClaudeConfig(context.dataDir, paths[0], force);
+        console.log("Copied .claude.json into the isolated Claude Code home.");
+        return 0;
+      } catch (error) {
+        console.error(errorText(error));
+        return 1;
+      }
     }
 
     if (command === "login") {

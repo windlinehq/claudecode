@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { ModelInfo, PluginContext } from "@windline/sdk";
 import { registerCli } from "../src/cli.js";
@@ -96,4 +99,33 @@ describe("windline-claudecode CLI", () => {
     expect(await run(["login"])).toBe(1);
     expect(output.stderr.at(-1)).toBe("login failed");
   });
+});
+
+it("copies a private Claude config and requires --force to replace it without printing its contents", async () => {
+  capture();
+  const dataDir = await mkdtemp(join(tmpdir(), "claude-copy-"));
+  try {
+    const source = join(dataDir, "source.json");
+    const target = join(dataDir, "sessions", "claude-home", ".claude.json");
+    const run = registerCli({ ...context, dataDir }, {
+      async status() { return {}; }, async login() {}, async logout() {}, async models() { return []; },
+    });
+    await writeFile(source, "private-invalid");
+    expect(await run(["copy-config", source])).toBe(1);
+    await writeFile(source, '{"private":true}');
+    expect(await run(["copy-config", source])).toBe(0);
+    expect((await stat(target)).mode & 0o777).toBe(0o600);
+    await writeFile(source, "{}");
+    expect(await run(["copy-config", source])).toBe(1);
+    expect(await readFile(target, "utf8")).toBe('{"private":true}');
+    expect(await run(["copy-config", "--force", source])).toBe(0);
+    expect(await readFile(target, "utf8")).toBe("{}");
+    expect((await stat(target)).mode & 0o777).toBe(0o600);
+    await writeFile(source, "invalid");
+    expect(await run(["copy-config", source, "--force"])).toBe(1);
+    expect(await readFile(target, "utf8")).toBe("{}");
+    expect(JSON.stringify(output)).not.toContain("private");
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });
