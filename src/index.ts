@@ -164,6 +164,6 @@ export default {
       logout: () => runAuthCommand(context, context.config, "logout"),
       models: () => current.cliModels(),
     });
-    return runCli(args);
+    return current.login.cli(args, () => runCli(args));
   },
 };

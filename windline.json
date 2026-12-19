@@ -7,6 +7,9 @@
   "provides": ["inference@1", "settings@1"],
   "want": ["secret@1"],
   "permissions": [
+    "secret.plugin.windline-claudecode.read",
+    "secret.plugin.windline-claudecode.write",
+    "secret.plugin.windline-claudecode.delete",
     "settings.providers.windline-claudecode.read",
     "settings.providers.windline-claudecode.write"
   ],

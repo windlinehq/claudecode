@@ -13,6 +13,7 @@ type CliCommand = "login" | "logout" | "status" | "models" | "copy-config";
 const commands: readonly CliCommand[] = ["login", "logout", "status", "models", "copy-config"];
 const copyUsage = "windline plugin claudecode copy-config [--force] [source-path]";
 const usage = `Usage
+  windline plugin claudecode migrate-secrets
   windline plugin claudecode login
   windline plugin claudecode logout [--json]
   windline plugin claudecode status [--json]

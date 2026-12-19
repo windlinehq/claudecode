@@ -115,6 +115,21 @@ For isolated Claude login, leave `oauthTokenEnv`, `authTokenEnv`, `apiKeyEnv`, `
 
 When an explicit credential source is configured, the provider uses it and disables `login` and `logout`. In that mode, `status --json` reports whether the selected environment variable or Windline secret is available; it does not make an inference request to check whether the credential is accepted. `models --json` requests the model list using the configured credential. API key, Anthropic auth-token, and OAuth token environment variables are read by the provider when it starts a Claude Code process.
 
+## Windline secret storage
+
+New file-based logins use Windline secrets when available. The native CLI still needs `sessions/claude-home/.credentials.json` under the plugin data directory during use. Windline restores it with mode 0600 for the operation, saves any refreshed credentials and removes the working copy after the last concurrent call. A crash or failed save can leave the private file behind. Check the file before retrying migration, which imports the local copy if it differs. Native OS keychain entries remain with the CLI.
+
+The plugin prefers `windline-localsecret`. Otherwise it uses the sole active `secret@1` provider. With no provider, new credentials use the existing local storage. A saved reference stays pinned to its provider. If access fails, restore the provider or its permissions and retry.
+
+Grant the Core user attached to `plugin:windline-claudecode` the three permissions below. Set `user` to that user ID. If this principal has no user yet, create a dedicated one and attach it first.
+
+```sh
+windline permission grant "$user" secret.plugin.windline-claudecode.read secret.plugin.windline-claudecode.write secret.plugin.windline-claudecode.delete
+windline plugin claudecode migrate-secrets
+```
+
+Run the migration with the runtime stopped, then start it again. The command verifies each plugin-managed credential before removing its local value. It is safe to repeat. It leaves environment variables, explicit config and host logins alone.
+
 ## Run through the Agent CLI
 
 The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.

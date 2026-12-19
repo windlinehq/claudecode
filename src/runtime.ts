@@ -1,3 +1,4 @@
+import { NativeLogin } from "./native-login.js";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, rm, stat, symlink } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -205,6 +206,7 @@ function findStructuredOutputError(result: SDKResultMessage, assistantError?: SD
 }
 
 export class ClaudeCodeRuntime {
+  login!: NativeLogin;
   private context?: PluginContext;
   private config: ClaudeCodeConfig = {};
   private overrides: RuntimeSettings = {};
@@ -223,6 +225,7 @@ export class ClaudeCodeRuntime {
 
   async open(context: PluginContext): Promise<void> {
     this.context = context;
+    this.login = new NativeLogin(context, ["sessions", "claude-home", ".credentials.json"], !!(context.config.apiKey || context.config.apiKeyEnv || context.config.apiKeySecret || context.config.authTokenEnv || context.config.oauthTokenEnv));
     this.config = context.config as ClaudeCodeConfig;
     this.validateConfig(this.config);
     await this.ensureRuntimeDirectories(context.dataDir);
@@ -440,9 +443,11 @@ export class ClaudeCodeRuntime {
   private async listModels(call: CallInfo): Promise<ModelInfo[]> {
     this.requireReady();
     this.requirePermission(call, inferencePermissions.modelsRead);
-    const auth = await resolveAuth(this.context!, this.config);
-    const models = await this.getModels(auth);
-    return models.map((model) => ({ ...model }));
+    return this.login.use(async () => {
+      const auth = await resolveAuth(this.context!, this.config);
+      const models = await this.getModels(auth);
+      return models.map((model) => ({ ...model }));
+    });
   }
 
   /** CLI entry points run as root; model reads here are an explicit plugin command, not a user inference-scope call. */
@@ -529,7 +534,7 @@ export class ClaudeCodeRuntime {
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
           validateRequest(effective, validatedOptions);
-          result = await this.executeRun(effective, validatedOptions, toolSpecs, eligibleNativeTools, settings);
+          result = await this.login.use(() => this.executeRun(effective, validatedOptions, toolSpecs, eligibleNativeTools, settings));
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
