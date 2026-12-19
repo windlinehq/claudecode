@@ -8,7 +8,7 @@
         "@anthropic-ai/claude-agent-sdk": "0.3.348",
         "@anthropic-ai/sdk": "^1.21.0",
         "@modelcontextprotocol/sdk": "^1.29.0",
-        "@windline/sdk": "0.2.0",
+        "@windline/sdk": "0.2.1",
         "ajv": "8.20.0",
       },
       "devDependencies": {
@@ -55,7 +55,7 @@
 
     "@windline/core": ["@windline/core@link:../core", { "bin": { "windline": "./bin/windline.ts" } }],
 
-    "@windline/sdk": ["@windline/sdk@0.2.0", "", {}, "sha512-mmo58RjTc2IWX97/mYY20B5yJmIlkNFa9RC+OUOrbCpk5XdoRhOt6HHP+/g3FunaLlZzcEfs00rdpslk2Ox6Ug=="],
+    "@windline/sdk": ["@windline/sdk@0.2.1", "", {}, "sha512-mP7sSbmUWKbbi/kQDBEOUChTdpq2gagVAtnpFFPIBSLeZ6UiIGp3vEDLatJjoz6sKTSbGdqTIs0o0K0hqTY9xw=="],
 
     "accepts": ["accepts@2.0.0", "", { "dependencies": { "mime-types": "^3.0.0", "negotiator": "^1.0.0" } }, "sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng=="],
 
