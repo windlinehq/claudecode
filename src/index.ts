@@ -6,13 +6,12 @@ import {
   type PluginContext,
   type PluginRunInvocation,
   type SettingsItem,
-  type SettingsPatch,
   type SettingsScopeProvider,
 } from "@windline/sdk";
 import { authStatus, runAuthCommand } from "./auth.js";
 import { registerCli } from "./cli.js";
 import { ClaudeCodeRuntime } from "./runtime.js";
-import { RuntimeSettingsStore } from "./settings-store.js";
+import { RuntimeSettingsStore, validateSettings } from "./settings-store.js";
 
 const PROVIDER = "windline-claudecode";
 const inferenceEditableFields = {
@@ -90,21 +89,38 @@ function settingsItems(): SettingsItem[] {
     { kind: "input", id: "handoffTokenCap", label: "Handoff history token cap", description: "Maximum history tokens included in new runs. Clearing restores the startup config or the 16,000-token default.", type: "number", mode: "configured", min: 1_024, max: 64_000, step: 1, unit: "tokens", value: values.handoffTokenCap, default: values.handoffTokenCapDefault },
     { kind: "input", id: "enabled", label: "Accept new inference runs", description: "Disabling rejects new inference calls. Active runs and model discovery continue.", type: "boolean", mode: "live", value: values.enabled, default: true },
     { kind: "input", id: "disableClaudeCodeTools", label: "Disable Claude Code Tools", description: "Hide Claude Code built-ins from new requests. Windline tools remain available.", type: "boolean", mode: "live", value: values.disableClaudeCodeTools, default: values.disableClaudeCodeToolsDefault, ...(values.disableClaudeCodeToolsDefault ? { disabled: true, disabledReason: "No native tools are enabled in the Claude Code configuration." } : {}) },
-  ] }];
-}
-
-function validateSettings(patch: SettingsPatch) {
-  const issues = [];
-  for (const [id, value] of Object.entries(patch)) {
-    if (id === "handoffTokenCap" && value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1_024 || value > 64_000)) {
-      issues.push({ inputId: id, message: "Use an integer from 1,024 to 64,000 tokens." });
-    } else if ((id === "enabled" || id === "disableClaudeCodeTools") && value !== undefined && typeof value !== "boolean") {
-      issues.push({ inputId: id, message: "Choose true or false." });
-    } else if (id !== "handoffTokenCap" && id !== "enabled" && id !== "disableClaudeCodeTools") {
-      issues.push({ inputId: id, message: "This setting is not supported." });
-    }
-  }
-  return issues;
+    {
+      kind: "input", id: "sessionCacheTtlDays", label: "Session cache lifetime", type: "number",
+      mode: "configured", min: 1, max: 365, step: 1, unit: "days",
+      description: "Remove expired session cache entries on future handoffs.",
+      value: values.sessionCacheTtlDays, default: values.sessionCacheTtlDaysDefault,
+    },
+    {
+      kind: "input", id: "systemPromptMode", label: "System prompt", type: "select", mode: "configured",
+      description: "Choose whether to append Windline instructions to Claude Code’s built-in prompt.",
+      options: [{ value: "custom", label: "Windline only" }, { value: "claude_code", label: "Claude Code and Windline" }],
+      value: values.systemPromptMode, default: values.systemPromptModeDefault,
+    },
+    {
+      kind: "input", id: "allowBackgroundTasks", label: "Allow background tasks", type: "boolean", mode: "configured",
+      description: "Allow background execution during approved native runs.",
+      value: values.allowBackgroundTasks, default: values.allowBackgroundTasksDefault,
+      ...(!values.allowBackgroundTasksDefault ? { disabled: true, disabledReason: "Disabled in the provider configuration." } : {}),
+    },
+    {
+      kind: "input", id: "showDiscoveredSkills", label: "Show discovered skills", type: "boolean", mode: "configured",
+      description: "Share workspace and user skills with Claude Code on native runs with Skill enabled.",
+      value: values.showDiscoveredSkills, default: values.showDiscoveredSkillsDefault,
+      ...(!values.skillsAvailable ? { disabled: true, disabledReason: "The provider configuration disables skill discovery or the Skill tool." } : {}),
+    },
+  ] }, {
+    kind: "group", id: "native", label: "Claude Code built-ins",
+    description: "Choose tools for approved native runs. Disable Claude Code Tools takes precedence over these choices.",
+    items: values.availableTools.map(name => ({
+      kind: "input", type: "boolean", mode: "configured", id: `native.${name}`, label: name,
+      value: values.nativeTools.includes(name), default: true,
+    })),
+  }];
 }
 
 export default {

@@ -183,6 +183,33 @@ describe("Claude Code inference runtime", () => {
     await runtime.close();
   });
 
+  it("uses the saved prompt, skills and background settings on the next native run", async () => {
+    const { runtime, queries } = await makeRuntime({
+      baseUrl: "http://localhost:43121", nativeTools: ["Read", "Skill", "Bash"], disabledTools: ["Bash"],
+    });
+    runtime.applySettings({
+      "native.Read": false, "native.Bash": true, showDiscoveredSkills: true,
+      allowBackgroundTasks: false, systemPromptMode: "claude_code",
+    });
+    const result = await runtime.scope().run({ caller: "unit-test" }, {
+      model: "claude-haiku-5-5", allowNativeTools: true, systemPrompt: "Example",
+      messages: [{ id: "message", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }, { requestApproval: async () => true });
+    expect(result.reason).toBe("stop");
+    expect(queries.at(-1)).toMatchObject({
+      systemPrompt: { type: "preset", preset: "claude_code", append: "Example" },
+      skills: "all", tools: ["Skill"], env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" },
+    });
+    await runtime.close();
+  });
+
+  it("keeps explicit startup restrictions after applying saved preferences", async () => {
+    const { runtime } = await makeRuntime({ showDiscoveredSkills: false, allowBackgroundTasks: false });
+    runtime.applySettings({ showDiscoveredSkills: true, allowBackgroundTasks: true });
+    expect(runtime.settingsValues()).toMatchObject({ showDiscoveredSkills: false, allowBackgroundTasks: false });
+    await runtime.close();
+  });
+
   it("does not expose native tools when requestApproval is missing", async () => {
     const { runtime, queries } = await makeRuntime({ baseUrl: "http://localhost:43121", nativeTools: ["Read"] });
     await runtime.scope().run({ caller: "unit-test" }, {

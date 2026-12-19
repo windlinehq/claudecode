@@ -13,7 +13,7 @@ import {
 } from "./session-cache.js";
 import { CLAUDE_CODE_PROJECT_DIR_NAME, claudeConfigDir, hasNativeSession, removeNativeSession, writeSessionHistory } from "./session-jsonl.js";
 
-const DEFAULT_SESSION_CACHE_TTL_DAYS = 30;
+export const DEFAULT_SESSION_CACHE_TTL_DAYS = 30;
 const sessionLockTails = new Map<string, Promise<void>>();
 
 export { CLAUDE_CODE_PROJECT_DIR_NAME, claudeConfigDir };
