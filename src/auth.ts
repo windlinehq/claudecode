@@ -16,8 +16,11 @@ export type ClaudeCodeConfig = {
   apiKey?: string;
   baseUrl?: string;
   systemPromptMode?: "custom" | "claude_code";
+  enabled?: boolean;
   nativeTools?: string[];
   disabledTools?: string[];
+  disabledNativeTools?: string[];
+  disableClaudeCodeTools?: boolean;
   allowBackgroundTasks?: boolean;
   showDiscoveredSkills?: boolean;
   handoffTokenCap?: number;

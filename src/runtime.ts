@@ -28,14 +28,13 @@ import type {
   ModelInfo,
   ProviderCapabilities,
   ReasoningEffort,
-  SettingsPatch,
   ToolResult,
   TokenUsage,
 } from "@windline/sdk";
 import type { PluginContext } from "@windline/sdk";
 import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import type { MessageParam } from "@anthropic-ai/sdk/resources";
-import { mergeSettings, type RuntimeSettings } from "./settings-store.js";
+import { validateClaudeCodeConfig } from "./config.js";
 import { DEFAULT_SESSION_CACHE_TTL_DAYS, prepareTurn } from "./session.js";
 import { type AuthResolution, type ClaudeCodeConfig, minimalEnvironment, resolveAuth } from "./auth.js";
 import { ClaudeCodeError, errorForSdkFailure, isResumeFailure, toInferenceError } from "./errors.js";
@@ -64,6 +63,10 @@ type AttemptResult = {
   nativeSessionId?: string;
   contextWindow?: number;
 };
+
+function hasExplicitAuth(config: ClaudeCodeConfig): boolean {
+  return Boolean(config.apiKey || config.apiKeyEnv || config.apiKeySecret || config.authTokenEnv || config.oauthTokenEnv);
+}
 
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
   try { callback?.(event); } catch { /* Consumer callbacks must not break stream settlement. */ }
@@ -209,7 +212,7 @@ export class ClaudeCodeRuntime {
   login!: NativeLogin;
   private context?: PluginContext;
   private config: ClaudeCodeConfig = {};
-  private overrides: RuntimeSettings = {};
+  private stopConfigChange?: () => void;
   private closed = false;
   private modelCache?: { loadedAt: number; authKey: string; models: ModelInfo[] };
   private readonly activeQueries = new Set<Query>();
@@ -225,45 +228,42 @@ export class ClaudeCodeRuntime {
 
   async open(context: PluginContext): Promise<void> {
     this.context = context;
-    this.login = new NativeLogin(context, ["sessions", "claude-home", ".credentials.json"], !!(context.config.apiKey || context.config.apiKeyEnv || context.config.apiKeySecret || context.config.authTokenEnv || context.config.oauthTokenEnv));
-    this.config = context.config as ClaudeCodeConfig;
+    this.config = context.config.get() as ClaudeCodeConfig;
     this.validateConfig(this.config);
+    this.login = new NativeLogin(context, ["sessions", "claude-home", ".credentials.json"], hasExplicitAuth(this.config));
     await this.ensureRuntimeDirectories(context.dataDir);
+    this.stopConfigChange = context.config.onChange((next) => {
+      this.config = next as ClaudeCodeConfig;
+      this.validateConfig(this.config);
+      this.modelCache = undefined;
+    });
   }
 
-  settingsValues() {
-    const availableTools = this.configuredNativeTools();
-    const disableClaudeCodeToolsDefault = availableTools.length === 0;
-    const showDiscoveredSkillsDefault = this.config.showDiscoveredSkills ?? false;
-    const allowBackgroundTasksDefault = this.config.allowBackgroundTasks ?? true;
-    const systemPromptModeDefault = this.config.systemPromptMode ?? "custom";
+  runtimeOptions(config = this.config) {
+    const availableTools = this.configuredNativeTools(config);
+    const disabledNativeTools = new Set(config.disabledNativeTools ?? []);
     return {
-      handoffTokenCap: this.overrides.handoffTokenCap ?? this.config.handoffTokenCap ?? 16_000,
-      handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
-      sessionCacheTtlDays: this.overrides.sessionCacheTtlDays ?? this.config.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS,
-      sessionCacheTtlDaysDefault: this.config.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS,
-      enabled: this.overrides.enabled ?? true,
+      handoffTokenCap: config.handoffTokenCap ?? 16_000,
+      sessionCacheTtlDays: config.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS,
+      enabled: config.enabled ?? true,
       availableTools,
-      nativeTools: availableTools.filter(name => this.overrides[`native.${name}`] !== false),
-      disableClaudeCodeTools: this.overrides.disableClaudeCodeTools === true || disableClaudeCodeToolsDefault,
-      disableClaudeCodeToolsDefault,
-      systemPromptMode: this.overrides.systemPromptMode ?? systemPromptModeDefault,
-      systemPromptModeDefault,
-      allowBackgroundTasks: allowBackgroundTasksDefault && (this.overrides.allowBackgroundTasks ?? true),
-      allowBackgroundTasksDefault,
-      showDiscoveredSkills: this.config.showDiscoveredSkills !== false && (this.overrides.showDiscoveredSkills ?? showDiscoveredSkillsDefault),
-      showDiscoveredSkillsDefault,
-      skillsAvailable: this.config.showDiscoveredSkills !== false && availableTools.includes("Skill"),
+      nativeTools: availableTools.filter((name) => !disabledNativeTools.has(name)),
+      disableClaudeCodeTools: config.disableClaudeCodeTools ?? false,
+      systemPromptMode: config.systemPromptMode ?? "custom",
+      allowBackgroundTasks: config.allowBackgroundTasks ?? true,
+      showDiscoveredSkills: config.showDiscoveredSkills ?? false,
     };
   }
 
-  applySettings(patch: SettingsPatch): void {
-    this.overrides = mergeSettings(this.overrides, patch);
+  configOptionNames(): string[] {
+    return this.configuredNativeTools();
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.stopConfigChange?.();
+    this.stopConfigChange = undefined;
     this.modelCache = undefined;
     for (const controller of this.activeControllers) controller.abort();
     for (const query of this.activeQueries) {
@@ -293,28 +293,16 @@ export class ClaudeCodeRuntime {
   }
 
   private validateConfig(config: ClaudeCodeConfig): void {
-    for (const key of ["allowBackgroundTasks", "showDiscoveredSkills"] as const) {
-      if (config[key] !== undefined && typeof config[key] !== "boolean") {
-        throw new ClaudeCodeError("invalid_request", `${key} must be a boolean.`);
-      }
-    }
-    for (const [key, names] of [["nativeTools", config.nativeTools], ["disabledTools", config.disabledTools]] as const) {
-      if (names !== undefined) {
-        if (!Array.isArray(names) || names.some((name) => typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name))) {
-          throw new ClaudeCodeError("invalid_request", `${key} must contain valid Claude Code tool names.`);
-        }
-        if (new Set(names).size !== names.length) throw new ClaudeCodeError("invalid_request", `${key} must not contain duplicates.`);
-      }
-    }
+    validateClaudeCodeConfig(config);
   }
 
-  private nativeToolNames(settings = this.settingsValues()): string[] {
-    return settings.disableClaudeCodeTools ? [] : settings.nativeTools;
+  private nativeToolNames(options = this.runtimeOptions()): string[] {
+    return options.disableClaudeCodeTools ? [] : options.nativeTools;
   }
 
-  private configuredNativeTools(): string[] {
-    const configured = this.config.nativeTools ?? [...BUILTIN_TOOL_NAMES];
-    const disabled = new Set(this.config.disabledTools ?? []);
+  private configuredNativeTools(config = this.config): string[] {
+    const configured = config.nativeTools ?? [...BUILTIN_TOOL_NAMES];
+    const disabled = new Set(config.disabledTools ?? []);
     return configured.filter((name) => !disabled.has(name));
   }
 
@@ -443,9 +431,10 @@ export class ClaudeCodeRuntime {
   private async listModels(call: CallInfo): Promise<ModelInfo[]> {
     this.requireReady();
     this.requirePermission(call, inferencePermissions.modelsRead);
+    const config = this.config;
     return this.login.use(async () => {
-      const auth = await resolveAuth(this.context!, this.config);
-      const models = await this.getModels(auth);
+      const auth = await resolveAuth(this.context!, config);
+      const models = await this.getModels(auth, undefined, config);
       return models.map((model) => ({ ...model }));
     });
   }
@@ -453,8 +442,9 @@ export class ClaudeCodeRuntime {
   /** CLI entry points run as root; model reads here are an explicit plugin command, not a user inference-scope call. */
   async cliModels(): Promise<ModelInfo[]> {
     this.requireReady();
-    const auth = await resolveAuth(this.context!, this.config);
-    const models = await this.getModels(auth);
+    const config = this.config;
+    const auth = await resolveAuth(this.context!, config);
+    const models = await this.getModels(auth, undefined, config);
     return models.map((model) => ({ ...model }));
   }
 
@@ -497,8 +487,9 @@ export class ClaudeCodeRuntime {
         ? { ...eventOptions, tools: { list: () => toolSpecs, call: options.tools.call.bind(options.tools) } }
         : eventOptions;
       validateRequest(original, validatedOptions);
-      const settings = this.settingsValues();
-      const eligibleNativeTools = original.allowNativeTools === true ? this.nativeToolNames(settings) : [];
+      const config = this.config;
+      const configOptions = this.runtimeOptions(config);
+      const eligibleNativeTools = original.allowNativeTools === true ? this.nativeToolNames(configOptions) : [];
       await this.validateWorkspaceDir(original.workspaceDir);
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
@@ -506,7 +497,7 @@ export class ClaudeCodeRuntime {
         if (!eligibleNativeTools.length) throw new ClaudeCodeError("permission_denied", "No Claude Code native tools are enabled by provider configuration.");
         this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
       }
-      if (!settings.enabled) throw new ClaudeCodeError("provider_unavailable", "New Claude Code inference runs are disabled in provider settings.");
+      if (!configOptions.enabled) throw new ClaudeCodeError("provider_unavailable", "New Claude Code inference runs are disabled in provider configuration.");
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
 
       const event: Record<string, unknown> = {
@@ -534,7 +525,7 @@ export class ClaudeCodeRuntime {
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
           validateRequest(effective, validatedOptions);
-          result = await this.login.use(() => this.executeRun(effective, validatedOptions, toolSpecs, eligibleNativeTools, settings));
+          result = await this.login.use(() => this.executeRun(effective, validatedOptions, toolSpecs, eligibleNativeTools, configOptions, config));
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -569,7 +560,8 @@ export class ClaudeCodeRuntime {
     options: InferenceRunOptions,
     toolSpecs: readonly InferenceToolSpec[],
     eligibleNativeTools: string[],
-    settings: ReturnType<ClaudeCodeRuntime["settingsValues"]>,
+    configOptions: ReturnType<ClaudeCodeRuntime["runtimeOptions"]>,
+    config: ClaudeCodeConfig,
   ): Promise<InferenceRunResult> {
     const controller = new AbortController();
     this.activeControllers.add(controller);
@@ -583,18 +575,18 @@ export class ClaudeCodeRuntime {
       const cwd = req.workspaceDir ? resolve(req.workspaceDir) : join(this.context!.dataDir, "scratch", "home");
       if (req.workspaceDir) await this.validateWorkspaceDir(req.workspaceDir);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const auth = await resolveAuth(this.context!, this.config);
+      const auth = await resolveAuth(this.context!, config);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const models = await this.getModels(auth, controller.signal);
+      const models = await this.getModels(auth, controller.signal, config);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const model = models.find((item) => item.id === req.model || item.metadata?.resolvedModel === req.model);
       if (!model && !auth.baseUrl) throw new ClaudeCodeError("model_not_found", "The selected model is not in Claude Code's available model list.");
       const effortUsed = effortFor(model, req.effort);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const { systemPromptMode } = settings;
+      const { systemPromptMode } = configOptions;
       const nativeTools = options.requestApproval ? eligibleNativeTools : [];
-      const showSkills = settings.showDiscoveredSkills && nativeTools.includes("Skill");
-      const background = nativeTools.length > 0 && settings.allowBackgroundTasks;
+      const showSkills = configOptions.showDiscoveredSkills && nativeTools.includes("Skill");
+      const background = nativeTools.length > 0 && configOptions.allowBackgroundTasks;
       const prepareArgs = {
         warn: (message: string) => this.warn(message),
         dataDir: this.context!.dataDir,
@@ -606,14 +598,14 @@ export class ClaudeCodeRuntime {
         req,
         opts: options,
         config: {
-          handoffTokenCap: settings.handoffTokenCap,
-          sessionCacheTtlDays: settings.sessionCacheTtlDays,
+          handoffTokenCap: configOptions.handoffTokenCap,
+          sessionCacheTtlDays: configOptions.sessionCacheTtlDays,
         },
       };
       prepared = await prepareTurn(prepareArgs);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const outputValidator = req.outputSchema ? compileSchema(req.outputSchema) : undefined;
-      const queryOptions = await this.baseOptions(auth, this.context!.dataDir, cwd, controller, req, effortUsed, model, systemPromptMode);
+      const queryOptions = await this.baseOptions(auth, this.context!.dataDir, cwd, controller, req, effortUsed, model, config, systemPromptMode);
       queryOptions.env = {
         ...queryOptions.env,
         ENABLE_TOOL_SEARCH: nativeTools.includes("ToolSearch") ? "true" : "false",
@@ -964,9 +956,9 @@ export class ClaudeCodeRuntime {
     }
   }
 
-  private async getModels(auth: AuthResolution, signal?: AbortSignal): Promise<ModelInfo[]> {
+  private async getModels(auth: AuthResolution, signal?: AbortSignal, config = this.config): Promise<ModelInfo[]> {
     if (this.modelCache && this.modelCache.authKey === auth.fingerprint && Date.now() - this.modelCache.loadedAt < 60_000) return this.modelCache.models;
-    const options = await this.baseOptions(auth, this.context!.dataDir, this.context!.dataDir, undefined);
+    const options = await this.baseOptions(auth, this.context!.dataDir, this.context!.dataDir, undefined, undefined, undefined, undefined, config);
     const models = await fetchModels((params) => this.trackQuery(params), options, signal, (query) => this.removeQuery(query));
     if (!this.closed && !signal?.aborted && models.length > 0) this.modelCache = { loadedAt: Date.now(), authKey: auth.fingerprint, models };
     return models;
@@ -980,7 +972,8 @@ export class ClaudeCodeRuntime {
     req?: InferenceRunRequest,
     effortUsed?: ReasoningEffort,
     modelInfo?: ModelInfo,
-    systemPromptMode = this.settingsValues().systemPromptMode,
+    config = this.config,
+    systemPromptMode = this.runtimeOptions(config).systemPromptMode,
   ): Promise<Options> {
     const configDir = auth.configDir;
     const scratchDir = this.scratchDir ?? join(dataDir, "scratch");
@@ -1022,7 +1015,7 @@ export class ClaudeCodeRuntime {
       includePartialMessages: true,
       verbatimPrompts: true,
       persistSession: Boolean(req?.handoff),
-      pathToClaudeCodeExecutable: this.config.claudePath || "claude",
+      pathToClaudeCodeExecutable: config.claudePath || "claude",
     };
     return options;
   }

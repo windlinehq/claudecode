@@ -4,41 +4,104 @@
   "displayName": "Claude Code",
   "icon": "src/icon.svg",
   "entry": "src/index.ts",
-  "provides": ["inference@1", "settings@1"],
+  "provides": ["inference@1"],
   "want": ["secret@1"],
   "permissions": [
     "secret.plugin.windline-claudecode.read",
     "secret.plugin.windline-claudecode.write",
     "secret.plugin.windline-claudecode.delete",
-    "settings.providers.windline-claudecode.read",
-    "settings.providers.windline-claudecode.write"
+    "config.plugins.windline-claudecode.read",
+    "config.plugins.windline-claudecode.write"
   ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
-      "claudePath": { "type": "string", "minLength": 1 },
-      "oauthTokenEnv": { "type": "string", "minLength": 1 },
-      "authTokenEnv": { "type": "string", "minLength": 1 },
-      "apiKeyEnv": { "type": "string", "minLength": 1 },
-      "apiKeySecret": { "type": "string", "minLength": 1 },
-      "apiKey": { "type": "string", "minLength": 1 },
-      "baseUrl": { "type": "string", "minLength": 1 },
-      "systemPromptMode": { "type": "string", "enum": ["custom", "claude_code"] },
-      "allowBackgroundTasks": { "type": "boolean", "description": "Allow Claude background execution during approved native runs. Defaults to true." },
-      "showDiscoveredSkills": { "type": "boolean", "description": "Show Claude Code skills from the workspace and user skill directories on native runs with Skill enabled. Defaults to false." },
+      "claudePath": { "title": "Claude executable", "type": "string", "minLength": 1 },
+      "oauthTokenEnv": { "title": "OAuth token environment variable", "type": "string", "minLength": 1 },
+      "authTokenEnv": { "title": "Auth token environment variable", "type": "string", "minLength": 1 },
+      "apiKeyEnv": { "title": "API key environment variable", "type": "string", "minLength": 1 },
+      "apiKeySecret": { "title": "API key secret reference", "type": "string", "minLength": 1 },
+      "apiKey": { "title": "API key", "type": "string", "minLength": 1, "writeOnly": true },
+      "baseUrl": { "title": "Anthropic API base URL", "type": "string", "minLength": 1 },
+      "systemPromptMode": {
+        "title": "System prompt",
+        "description": "Choose Windline's prompt or Claude Code's built-in prompt with Windline instructions appended.",
+        "type": "string",
+        "enum": ["custom", "claude_code"],
+        "default": "custom",
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "control": "select" }
+      },
+      "enabled": {
+        "title": "Accept new inference runs",
+        "description": "Disabling rejects new inference calls. Active runs and model discovery continue.",
+        "type": "boolean",
+        "default": true,
+        "x-windline": { "live": true }
+      },
+      "allowBackgroundTasks": {
+        "title": "Allow background tasks",
+        "description": "Allow background execution during approved native runs. Defaults to true.",
+        "type": "boolean",
+        "default": true,
+        "x-windline": { "live": true }
+      },
+      "showDiscoveredSkills": {
+        "title": "Show discovered skills",
+        "description": "Share workspace and user skills on native runs with Skill enabled. Defaults to false.",
+        "type": "boolean",
+        "default": false,
+        "x-windline": { "live": true }
+      },
+      "disableClaudeCodeTools": {
+        "title": "Disable Claude Code tools",
+        "description": "Hide all Claude Code built-ins from new requests. Windline tools remain available.",
+        "type": "boolean",
+        "default": false,
+        "x-windline": { "editable": true, "live": true, "group": "Claude Code built-ins" }
+      },
       "nativeTools": {
+        "title": "Allowed Claude Code tools",
+        "description": "Operator allowlist for Claude Code built-ins. An empty list excludes all built-ins.",
         "type": "array",
         "uniqueItems": true,
-        "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" }
+        "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+        "x-windline": { "live": true }
       },
       "disabledTools": {
+        "title": "Excluded Claude Code tools",
+        "description": "Operator exclusions from the Claude Code built-in tool catalog.",
         "type": "array",
         "uniqueItems": true,
-        "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" }
+        "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+        "x-windline": { "live": true }
       },
-      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
-      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 }
+      "disabledNativeTools": {
+        "title": "Disabled Claude Code tools",
+        "description": "Further restrict the operator allowlist. Omit this field to keep every allowed tool enabled.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+        "x-windline": { "editable": true, "live": true, "group": "Claude Code built-ins", "control": "multiselect", "options": "availableNativeTools" }
+      },
+      "handoffTokenCap": {
+        "title": "Handoff history token cap",
+        "description": "Maximum history tokens included in a new inference run. Older entries may be omitted when history does not fit.",
+        "type": "integer",
+        "minimum": 1024,
+        "maximum": 64000,
+        "default": 16000,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "unit": "tokens" }
+      },
+      "sessionCacheTtlDays": {
+        "title": "Session cache lifetime",
+        "description": "Remove expired session cache entries during future handoffs.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 365,
+        "default": 30,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "unit": "days", "control": "duration" }
+      }
     },
     "additionalProperties": false
   }

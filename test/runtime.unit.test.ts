@@ -96,11 +96,19 @@ function fakeContext(
   deniedPermission?: string,
   editRunStart?: (data: Record<string, unknown>) => Record<string, unknown>,
   cancelRunStart = false,
-): PluginContext {
-  return {
+): { context: PluginContext; updateConfig(next: Record<string, unknown>): void } {
+  let activeConfig = config;
+  const configListeners = new Set<(next: Record<string, unknown>, previous: Record<string, unknown>) => void>();
+  const context = {
     name: "windline-claudecode",
     dataDir,
-    config,
+    config: {
+      get: () => activeConfig,
+      onChange: (listener: (next: Record<string, unknown>, previous: Record<string, unknown>) => void) => {
+        configListeners.add(listener);
+        return () => configListeners.delete(listener);
+      },
+    },
     missingWantedScopes: [],
     scopes: { providers: () => [], call: async () => undefined, as: () => undefined },
     permissions: { check: ({ permission }: { permission: string }) => ({ allowed: permission !== deniedPermission }) },
@@ -113,6 +121,14 @@ function fakeContext(
       return { cancelled: false, cancels: [], errors: [], result };
     },
   } as unknown as PluginContext;
+  return {
+    context,
+    updateConfig(next) {
+      const previous = activeConfig;
+      activeConfig = next;
+      for (const listener of configListeners) listener(next, previous);
+    },
+  };
 }
 
 async function makeRuntime(
@@ -132,8 +148,9 @@ async function makeRuntime(
   const closeCounts: number[] = [];
   const starts: Array<Record<string, unknown>> = [];
   const runtime = new ClaudeCodeRuntime(fakeQueryFactory(queries, closeCounts, modelCatalog, resultText, streamedText, unexpectedNativeTool, promptCapture));
-  await runtime.open(fakeContext(dataDir, config, starts, deniedPermission, editRunStart, cancelRunStart));
-  return { dataDir, runtime, queries, closeCounts, starts };
+  const fake = fakeContext(dataDir, config, starts, deniedPermission, editRunStart, cancelRunStart);
+  await runtime.open(fake.context);
+  return { dataDir, runtime, queries, closeCounts, starts, updateConfig: fake.updateConfig };
 }
 
 describe("Claude Code inference runtime", () => {
@@ -155,10 +172,10 @@ describe("Claude Code inference runtime", () => {
   });
 
   it("keeps the current Claude tool list through RunStart and hides it on the next request", async () => {
-    const { runtime, queries } = await makeRuntime(
+    const { runtime, queries, updateConfig } = await makeRuntime(
       { baseUrl: "http://localhost:43121", nativeTools: ["Read", "ToolSearch"] },
       undefined, undefined, "hello", ["hello"], data => {
-        runtime.applySettings({ disableClaudeCodeTools: true });
+        updateConfig({ baseUrl: "http://localhost:43121", nativeTools: ["Read", "ToolSearch"], disabledNativeTools: ["Read", "ToolSearch"] });
         return data;
       },
     );
@@ -183,14 +200,50 @@ describe("Claude Code inference runtime", () => {
     await runtime.close();
   });
 
-  it("uses the saved prompt, skills and background settings on the next native run", async () => {
-    const { runtime, queries } = await makeRuntime({
+  it("lets an in-flight run finish when a committed pause blocks the next run", async () => {
+    const initial = { baseUrl: "http://localhost:43121" };
+    let paused = false;
+    const { runtime, queries, updateConfig } = await makeRuntime(
+      initial,
+      undefined,
+      undefined,
+      "hello",
+      ["hello"],
+      (data) => {
+        if (!paused) {
+          paused = true;
+          updateConfig({ ...initial, enabled: false });
+        }
+        return data;
+      },
+    );
+    const request = {
+      model: "claude-haiku-5-5",
+      messages: [{ id: "pause-input", role: "user" as const, parts: [{ type: "text" as const, text: "hello" }] }],
+    };
+
+    expect((await runtime.scope().run({ caller: "unit-test" }, request)).reason).toBe("stop");
+    const queryCount = queries.length;
+    expect((await runtime.scope().run({ caller: "unit-test" }, request)).error?.code).toBe("provider_unavailable");
+    expect(queries).toHaveLength(queryCount);
+    expect(await runtime.scope().getCapabilities({ caller: "unit-test" })).toMatchObject({ provider: "windline-claudecode" });
+
+    updateConfig({ ...initial, enabled: true });
+    expect((await runtime.scope().run({ caller: "unit-test" }, request)).reason).toBe("stop");
+    await runtime.close();
+  });
+
+  it("uses committed prompt and tool preferences on the next native run", async () => {
+    const { runtime, queries, updateConfig } = await makeRuntime({
       baseUrl: "http://localhost:43121", nativeTools: ["Read", "Skill", "Bash"], disabledTools: ["Bash"],
+      handoffTokenCap: 24_000, sessionCacheTtlDays: 7,
     });
-    runtime.applySettings({
-      "native.Read": false, "native.Bash": true, showDiscoveredSkills: true,
-      allowBackgroundTasks: false, systemPromptMode: "claude_code",
+    updateConfig({
+      baseUrl: "http://localhost:43121", nativeTools: ["Read", "Skill", "Bash"], disabledTools: ["Bash"],
+      disabledNativeTools: ["Read"], showDiscoveredSkills: true, allowBackgroundTasks: false,
+      systemPromptMode: "claude_code", handoffTokenCap: 12_000, sessionCacheTtlDays: 14,
     });
+    expect(runtime.runtimeOptions()).toMatchObject({ handoffTokenCap: 12_000, sessionCacheTtlDays: 14 });
     const result = await runtime.scope().run({ caller: "unit-test" }, {
       model: "claude-haiku-5-5", allowNativeTools: true, systemPrompt: "Example",
       messages: [{ id: "message", role: "user", parts: [{ type: "text", text: "hello" }] }],
@@ -203,10 +256,10 @@ describe("Claude Code inference runtime", () => {
     await runtime.close();
   });
 
-  it("keeps explicit startup restrictions after applying saved preferences", async () => {
-    const { runtime } = await makeRuntime({ showDiscoveredSkills: false, allowBackgroundTasks: false });
-    runtime.applySettings({ showDiscoveredSkills: true, allowBackgroundTasks: true });
-    expect(runtime.settingsValues()).toMatchObject({ showDiscoveredSkills: false, allowBackgroundTasks: false });
+  it("keeps operator tool exclusions in force after live preference changes", async () => {
+    const { runtime, updateConfig } = await makeRuntime({ nativeTools: ["Read"], disabledTools: ["Read"], showDiscoveredSkills: false, allowBackgroundTasks: false });
+    updateConfig({ nativeTools: ["Read"], disabledTools: ["Read"], disabledNativeTools: [], showDiscoveredSkills: false, allowBackgroundTasks: false });
+    expect(runtime.runtimeOptions()).toMatchObject({ showDiscoveredSkills: false, allowBackgroundTasks: false, nativeTools: [] });
     await runtime.close();
   });
 
@@ -553,7 +606,7 @@ describe("Claude Code inference runtime", () => {
       } as unknown as Query;
     };
     const runtime = new ClaudeCodeRuntime(factory);
-    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts));
+    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts).context);
     const result = await runtime.scope().run({ caller: "unit-test" }, {
       model: "claude-haiku-5-5",
       handoff: {
@@ -658,7 +711,7 @@ describe("Claude Code inference runtime", () => {
     const previous: HandoffEntry = { id: "window-previous", seq: 1, role: "assistant", kind: "message", status: "completed", parts: [{ type: "text", text: "older context" }], hash: "window-previous-hash", createdAt: 1 };
     const firstInput: HandoffEntry = { id: "window-first-input", seq: 2, role: "user", kind: "message", status: "completed", parts: [{ type: "text", text: "first request" }], hash: "window-first-hash", createdAt: 2 };
     const firstRuntime = new ClaudeCodeRuntime(factory);
-    await firstRuntime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, []));
+    await firstRuntime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, []).context);
     const firstResult = await firstRuntime.scope().run({ caller: "unit-test" }, {
       model,
       systemPrompt: "stable system prompt",
@@ -681,7 +734,7 @@ describe("Claude Code inference runtime", () => {
     const foreign: HandoffEntry = { id: "window-foreign", seq: 3, role: "assistant", kind: "message", status: "completed", parts: [{ type: "text", text: "foreign prior turn" }], hash: "window-foreign-hash", createdAt: 3 };
     const current: HandoffEntry = { id: "window-current", seq: 4, role: "user", kind: "message", status: "completed", parts: [{ type: "text", text: "continue" }], hash: "window-current-hash", createdAt: 4 };
     const secondRuntime = new ClaudeCodeRuntime(factory);
-    await secondRuntime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, []));
+    await secondRuntime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, []).context);
     const secondResult = await secondRuntime.scope().run({ caller: "unit-test" }, {
       model,
       systemPrompt: "stable system prompt",
@@ -751,7 +804,7 @@ describe("Claude Code inference runtime", () => {
       } as unknown as Query;
     };
     const runtime = new ClaudeCodeRuntime(factory);
-    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts));
+    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts).context);
     const events: Array<Record<string, unknown>> = [];
     const result = await runtime.scope().run({ caller: "unit-test" }, {
       model: "claude-haiku-5-5",
@@ -808,7 +861,7 @@ describe("Claude Code inference runtime", () => {
       } as unknown as Query;
     };
     const runtime = new ClaudeCodeRuntime(factory);
-    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts));
+    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts).context);
     const ownedScratch = (await readdir(scratchRoot)).find((name) => name.startsWith("runtime-"));
     const events: Array<Record<string, unknown>> = [];
     const running = runtime.scope().run({ caller: "unit-test" }, {
@@ -1026,7 +1079,7 @@ describe("Claude Code inference runtime", () => {
     const runtime = new ClaudeCodeRuntime(factory);
     const logs: string[] = [];
     await runtime.open({
-      ...fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts),
+      ...fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, starts).context,
       log: (line) => logs.push(line),
     });
     const result = await runtime.scope().run({ caller: "unit-test" }, {
@@ -1090,7 +1143,7 @@ describe("Claude Code inference runtime", () => {
       } as unknown as Query;
     };
     const runtime = new ClaudeCodeRuntime(factory);
-    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, []));
+    await runtime.open(fakeContext(dataDir, { baseUrl: "http://localhost:43121" }, []).context);
     for (const item of cases) {
       const result = await runtime.scope().run({ caller: "unit-test" }, {
         model: "claude-haiku-5-5",
