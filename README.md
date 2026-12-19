@@ -163,6 +163,8 @@ bun test
 bun run typecheck
 ```
 
+A project move keeps the native Claude UUID when the transcript, model, account, tools and prompt still match. Claude resumes in the new directory. Changed instructions or incompatible history trigger a fresh import from Agent.
+
 The integration tests require Claude Code CLI 2.1.327 or newer on `PATH` and use the real Agent SDK with a local mock Anthropic API. They verify model listing through Core's root plugin command, the Windline MCP tool bridge including its final assistant reply, native tool disabling, handoff history import, native session resume, and Agent CLI send/resume across separate Core processes. These tests make no paid API calls and do not use an account credential. Tests that need Claude Code skip when the command is unavailable.
 
 ## Optional live Haiku smoke test

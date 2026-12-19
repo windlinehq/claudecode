@@ -88,7 +88,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       req.systemPrompt ?? "",
     ].join("\u0000"));
     const toolSpecs = opts.tools?.list() ?? handoff.tools ?? [];
-    const compatibility = compatibilityKey({
+    const compatibilityFor = (cwd: string) => compatibilityKey({
       model: req.model,
       cwd,
       authKey: args.authKey,
@@ -98,16 +98,21 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       nativeConfig: args.nativeConfig,
     });
 
+    const compatibility = compatibilityFor(cwd);
     const baseRecord = await cache.get(handoff.sessionId);
+    // Claude stores all Windline transcripts in the same private project.
+    // Check the prior cwd with today's prompt, tools, auth and model. The SDK
+    // resumes in the new cwd and commit records it only after a successful turn.
+    const previousKey = baseRecord && baseRecord.cwd !== cwd ? compatibilityFor(baseRecord.cwd) : compatibility;
     const nativeTranscriptExists = baseRecord
       ? await hasNativeSession(args.dataDir, baseRecord.nativeSessionId)
       : false;
-    const canUseCached = Boolean(baseRecord && nativeTranscriptExists && canResume(baseRecord, handoff, compatibility));
+    const canUseCached = Boolean(baseRecord && nativeTranscriptExists && canResume(baseRecord, handoff, previousKey));
     const resumedRecord = canUseCached ? baseRecord : undefined;
     const contextWindow = isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow : args.contextWindow;
     if (baseRecord && !nativeTranscriptExists) await invalidate();
     const historyToSend = resumedRecord
-      ? missedHistory(resumedRecord, handoff, compatibility)
+      ? missedHistory(resumedRecord, handoff, previousKey)
       : missedHistory(undefined, handoff);
     const tokenCap = args.config?.handoffTokenCap;
     const historyOptions = {

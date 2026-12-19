@@ -150,7 +150,7 @@ function driverSource(): string {
         ];
         const second = await call("run", {
           model: modelId,
-          workspaceDir: args[2],
+          workspaceDir: args[4],
           handoff: handoff(nextHistory, ids[4], secondRunId),
           allowNativeTools: false,
         });
@@ -520,7 +520,7 @@ it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same 
   try {
     const plugin = core.plugins.find(({ manifest }) => manifest.name === "windline-claudecode");
     if (!plugin) throw new Error("Core did not load windline-claudecode.");
-    expect(await core.runPlugin("integration-driver", ["handoff", env.driverOutput, env.root, plugin.dataDir])).toBe(0);
+    expect(await core.runPlugin("integration-driver", ["handoff", env.driverOutput, env.root, plugin.dataDir, env.home])).toBe(0);
     const output = JSON.parse(await readFile(env.driverOutput, "utf8")) as {
       capabilities: { nativeToolsDisabled: boolean };
       first: { reason: string; text: string };
@@ -549,6 +549,7 @@ it.skipIf(!claudePath)("imports handoff history into JSONL and resumes the same 
     expect(jsonl[0]?.split(/[\\/]/).at(-1)).toBe(`${nativeSessionId}.jsonl`);
     const transcript = await readFile(jsonl[0]!, "utf8");
     expect(transcript).toContain("windline-history-sentinel-7f4c");
+    expect(transcript.trim().split("\n").map(line => JSON.parse(line)).filter(row => row.message).at(-1)?.cwd).toBe(env.home);
     const transcriptMessages = transcript.trim().split("\n").map((line) => {
       const entry: unknown = JSON.parse(line);
       if (!entry || typeof entry !== "object") return undefined;
