@@ -1,6 +1,8 @@
 {
   "name": "windline-claudecode",
   "shortname": "claudecode",
+  "displayName": "Claude Code",
+  "icon": "src/icon.svg",
   "entry": "src/index.ts",
   "provides": ["inference@1", "settings@1"],
   "want": ["secret@1"],
