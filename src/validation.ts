@@ -20,7 +20,19 @@ const UNSUPPORTED_DRAFT_2020_KEYWORDS = new Set([
   "unevaluatedProperties",
 ]);
 const MIME_TYPE = /^[\w.+-]+\/[\w.+-]+$/;
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_CHARS = /^[A-Za-z0-9+/]*={0,2}$/;
+const TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const VALIDATOR_CACHE_MAX = 256;
+
+const sharedAjv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
+const validatorCache = new Map<string, (value: unknown) => boolean>();
+
+export type ValidatedRequestArtifacts = {
+  toolSpecs: InferenceToolSpec[];
+  toolValidators: Map<string, (value: unknown) => boolean>;
+  outputValidator?: (value: unknown) => boolean;
+  normalizedOutputSchema?: Record<string, unknown>;
+};
 
 function invalidRequest(): never {
   throw new ClaudeCodeError("invalid_request", "The inference request is malformed.");
@@ -34,8 +46,16 @@ function isString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
+export function isValidBase64(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if ((len & 3) !== 0) return false;
+  return BASE64_CHARS.test(value);
+}
+
 function isBase64(value: unknown): value is string {
-  return typeof value === "string" && BASE64.test(value);
+  return isValidBase64(value);
 }
 
 function isMimeType(value: unknown): value is string {
@@ -111,14 +131,15 @@ function validateMessagePart(value: unknown, handoff: boolean): void {
   }
 }
 
-function validateToolSpecs(value: unknown): asserts value is InferenceToolSpec[] {
+function validateToolSpecs(value: unknown, collectValidators?: Map<string, (value: unknown) => boolean>): asserts value is InferenceToolSpec[] {
   if (!Array.isArray(value)) invalidRequest();
   const names = new Set<string>();
   for (const spec of value) {
     if (!isObject(spec) || !isString(spec.name) || names.has(spec.name) || typeof spec.description !== "string" || !isObject(spec.inputSchema)) invalidRequest();
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(spec.name)) invalidRequest();
+    if (!TOOL_NAME_RE.test(spec.name)) invalidRequest();
     names.add(spec.name);
-    compileSchema(spec.inputSchema);
+    const validator = compileSchema(spec.inputSchema);
+    collectValidators?.set(spec.name, validator);
   }
 }
 
@@ -206,10 +227,22 @@ function validatePlainMessages(value: unknown): void {
   }
 }
 
-export function validateRequest(value: unknown, options: InferenceRunOptions = {}): asserts value is InferenceRunRequest {
+export function validateEditableFields(value: InferenceRunRequest): void {
   if (!isObject(value) || !isString(value.model) || !value.model.trim()) invalidRequest();
-  const toolSpecs = readToolSpecs(options.tools);
-  validateToolSpecs(toolSpecs);
+  if (value.effort !== undefined && !EFFORTS.includes(value.effort as (typeof EFFORTS)[number])) invalidRequest();
+  if (value.fast !== undefined && typeof value.fast !== "boolean") invalidRequest();
+  if (value.maxOutputTokens !== undefined && (!Number.isSafeInteger(value.maxOutputTokens) || (value.maxOutputTokens as number) < 1)) invalidRequest();
+}
+
+export function validateRequestWithArtifacts(
+  value: unknown,
+  options: InferenceRunOptions = {},
+  preReadToolSpecs?: InferenceToolSpec[],
+): ValidatedRequestArtifacts {
+  if (!isObject(value) || !isString(value.model) || !value.model.trim()) invalidRequest();
+  const toolSpecs = preReadToolSpecs ?? readToolSpecs(options.tools);
+  const toolValidators = new Map<string, (value: unknown) => boolean>();
+  validateToolSpecs(toolSpecs, toolValidators);
   if (Boolean(value.messages) === Boolean(value.handoff)) invalidRequest();
   if (value.effort !== undefined && !EFFORTS.includes(value.effort as (typeof EFFORTS)[number])) invalidRequest();
   if (value.maxOutputTokens !== undefined && (!Number.isSafeInteger(value.maxOutputTokens) || (value.maxOutputTokens as number) < 1)) invalidRequest();
@@ -223,20 +256,64 @@ export function validateRequest(value: unknown, options: InferenceRunOptions = {
   if (options.attachments !== undefined && typeof options.attachments.read !== "function") invalidRequest();
   if (value.messages !== undefined) validatePlainMessages(value.messages);
   if (value.handoff !== undefined) validateHandoff(value.handoff, options, toolSpecs);
+  let outputValidator: ((value: unknown) => boolean) | undefined;
+  let normalizedOutputSchema: Record<string, unknown> | undefined;
   if (value.outputSchema !== undefined) {
     if (!isObject(value.outputSchema)) invalidRequest();
-    compileSchema(value.outputSchema);
-    normalizeOutputSchema(value.outputSchema);
+    outputValidator = compileSchema(value.outputSchema);
+    normalizedOutputSchema = normalizeOutputSchema(value.outputSchema);
+  }
+  return {
+    toolSpecs,
+    toolValidators,
+    ...(outputValidator ? { outputValidator } : {}),
+    ...(normalizedOutputSchema ? { normalizedOutputSchema } : {}),
+  };
+}
+
+export function validateRequest(value: unknown, options: InferenceRunOptions = {}): asserts value is InferenceRunRequest {
+  validateRequestWithArtifacts(value, options);
+}
+
+export function compileSchemaCached(
+  schema: Record<string, unknown>,
+  errorMessage = "The supplied JSON Schema 2020-12 document is invalid.",
+): (value: unknown) => boolean {
+  let cacheKey: string | undefined;
+  try {
+    cacheKey = JSON.stringify(schema);
+  } catch {
+    // Fall through to uncached compile to preserve exact error behavior.
+  }
+  if (cacheKey !== undefined) {
+    const cached = validatorCache.get(cacheKey);
+    if (cached) {
+      validatorCache.delete(cacheKey);
+      validatorCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+  try {
+    const isolated = cacheKey === undefined || cacheKey.includes('"$id"') || cacheKey.includes('"$dynamicAnchor"');
+    const ajv = isolated
+      ? new Ajv2020({ allErrors: false, strict: false, validateFormats: false })
+      : sharedAjv;
+    const validator = ajv.compile(schema) as (value: unknown) => boolean;
+    if (cacheKey !== undefined) {
+      if (validatorCache.size >= VALIDATOR_CACHE_MAX) {
+        const oldest = validatorCache.keys().next().value;
+        if (oldest !== undefined) validatorCache.delete(oldest);
+      }
+      validatorCache.set(cacheKey, validator);
+    }
+    return validator;
+  } catch {
+    throw new ClaudeCodeError("invalid_request", errorMessage);
   }
 }
 
 export function compileSchema(schema: Record<string, unknown>): (value: unknown) => boolean {
-  try {
-    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
-    return ajv.compile(schema);
-  } catch {
-    throw new ClaudeCodeError("invalid_request", "The supplied JSON Schema 2020-12 document is invalid.");
-  }
+  return compileSchemaCached(schema, "The supplied JSON Schema 2020-12 document is invalid.");
 }
 
 const SCHEMA_MAP_KEYWORDS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);

@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import Ajv2020 from "ajv/dist/2020.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { InferenceStreamEvent, InferenceToolBridge, InferenceToolSpec, ToolResult } from "@windline/sdk";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeCodeError } from "./errors.js";
+import { compileSchemaCached } from "./validation.js";
 
 type JsonSchema = Record<string, unknown>;
 type EventCallback = (event: InferenceStreamEvent) => void;
@@ -15,12 +15,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function compileValidator(schema: JsonSchema): Validator {
-  try {
-    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
-    return ajv.compile(schema);
-  } catch {
-    throw new ClaudeCodeError("invalid_request", "A Windline tool has an invalid JSON Schema.");
-  }
+  return compileSchemaCached(schema, "A Windline tool has an invalid JSON Schema.");
 }
 
 function callIdFrom(extra: unknown, used: Set<string>): string {
@@ -99,6 +94,7 @@ export function makeToolServer(
   callback: EventCallback | undefined,
   signal: AbortSignal,
   providedSpecs?: readonly InferenceToolSpec[],
+  precompiledValidators?: ReadonlyMap<string, Validator>,
 ): ReturnType<typeof createSdkMcpServer> | undefined {
   if (!bridge) return undefined;
   const specs = providedSpecs ?? bridge.list();
@@ -110,7 +106,8 @@ export function makeToolServer(
       throw new ClaudeCodeError("invalid_request", "Windline tool names must be unique and use letters, digits, underscores, or hyphens.");
     }
     if (!isObject(spec.inputSchema)) throw new ClaudeCodeError("invalid_request", `Tool ${spec.name} must have an object JSON Schema.`);
-    byName.set(spec.name, { spec, validator: compileValidator(spec.inputSchema) });
+    const validator = precompiledValidators?.get(spec.name) ?? compileValidator(spec.inputSchema);
+    byName.set(spec.name, { spec, validator });
   }
 
   // Keep the SDK's supported in-process MCP config and server instance, while
