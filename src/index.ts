@@ -81,13 +81,14 @@ export default {
       console.error("windline-claudecode has not finished initializing.");
       return 1;
     }
-    const { context, args } = invocation;
+    const { context, args, cli } = invocation;
     const runCli = registerCli(context, {
-      status: () => authStatus(context, context.config.get()),
-      login: () => runAuthCommand(context, context.config.get(), "login"),
-      logout: () => runAuthCommand(context, context.config.get(), "logout"),
-      models: () => current.cliModels(),
+      status: () => current.login.use(() => authStatus(context, context.config.get()), "status"),
+      login: () => current.login.use(async () => { await runAuthCommand(context, context.config.get(), "login"); return 0; }, "login").then(() => {}),
+      logout: () => current.login.use(async () => { await runAuthCommand(context, context.config.get(), "logout"); return 0; }, "logout").then(() => {}),
+      models: () => current.login.use(() => current.cliModels(), "models"),
+      migrateSecrets: () => current.login.use(async () => 0, "migrate-secrets").then(() => {}),
     });
-    return current.login.cli(args, () => runCli(args));
+    return runCli(args, cli);
   },
 };

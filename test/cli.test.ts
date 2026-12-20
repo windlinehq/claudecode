@@ -2,7 +2,8 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import type { ModelInfo, PluginContext } from "@windline/sdk";
+import type { CliPrompts, ModelInfo, PluginContext } from "@windline/sdk";
+import { createPluginCliHost } from "@windline/core";
 import { registerCli } from "../src/cli.js";
 
 const context = { name: "windline-claudecode" } as PluginContext;
@@ -128,4 +129,44 @@ it("copies a private Claude config and requires --force to replace it without pr
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+it("supports Core-style interactive menu, confirmations, and per-command help", async () => {
+  const out: string[] = [];
+  const err: string[] = [];
+  const io = { out: (line: string) => out.push(line), err: (line: string) => err.push(line) };
+  const calls: string[] = [];
+  const answers: (string | boolean)[] = ["models", "logout", false, "logout", true, "migrate-secrets", true];
+  const prompts: CliPrompts = {
+    async select(_message, options) {
+      const next = String(answers.shift());
+      expect(options.map((o) => String(o.value))).toContain(next);
+      return next as never;
+    },
+    async multiselect() { return []; },
+    async text() { return ""; },
+    async password() { return ""; },
+    async confirm() { return answers.shift() === true; },
+  };
+  const host = createPluginCliHost({ interactive: true, io, prompts });
+  const run = registerCli(context, {
+    async status() { calls.push("status"); return { signedIn: true }; },
+    async login() { calls.push("login"); },
+    async logout() { calls.push("logout"); },
+    async models() { calls.push("models"); return [model]; },
+    async migrateSecrets() { calls.push("migrate-secrets"); },
+  });
+
+  expect(await run(["--help"], host)).toBe(0);
+  expect(out[0]).toContain("Windline Claude Code  windline plugin claudecode <command> [options]");
+  expect(out[0]).toContain("Account");
+  expect(await run(["help", "migrate-secrets"], host)).toBe(0);
+  expect(out.at(-1)).toContain("windline plugin claudecode migrate-secrets");
+
+  expect(await run([], host)).toBe(0);
+  expect(await run([], host)).toBe(0);
+  expect(await run([], host)).toBe(0);
+  expect(await run([], host)).toBe(0);
+  expect(calls).toEqual(["models", "logout", "migrate-secrets"]);
+  expect(answers).toHaveLength(0);
 });
