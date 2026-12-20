@@ -42,6 +42,32 @@ export type AuthCommand = "login" | "logout";
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const AUTH_STATUS_TIMEOUT_MS = 15_000;
 const AUTH_STATUS_KILL_GRACE_MS = 1_000;
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const FINGERPRINT_CACHE_MAX = 64;
+
+type FileStatSig = { exists: boolean; ino: number; mtimeMs: number; ctimeMs: number; size: number };
+type FingerprintCacheEntry = {
+  claudeJson: FileStatSig;
+  credentialsJson: FileStatSig;
+  fingerprint: string;
+};
+const isolatedFingerprintCache = new Map<string, FingerprintCacheEntry>();
+
+function sameStatSig(a: FileStatSig, b: FileStatSig): boolean {
+  return a.exists === b.exists && a.ino === b.ino && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.size === b.size;
+}
+
+async function statRegularFile(path: string): Promise<FileStatSig> {
+  try {
+    const st = await lstat(path);
+    if (st.isFile() && !st.isSymbolicLink() && st.size <= 1_000_000) {
+      return { exists: true, ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size };
+    }
+  } catch {
+    // Missing or unreadable file.
+  }
+  return { exists: false, ino: 0, mtimeMs: 0, ctimeMs: 0, size: 0 };
+}
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -60,8 +86,7 @@ export function validateBaseUrl(value: string | undefined): string | undefined {
   } catch {
     throw new ClaudeCodeError("invalid_request", "baseUrl must be a valid URL.");
   }
-  const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && localHosts.has(url.hostname.toLowerCase()))) {
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOCAL_HOSTS.has(url.hostname.toLowerCase()))) {
     throw new ClaudeCodeError("invalid_request", "baseUrl must use HTTPS, or HTTP on localhost for a local test server.");
   }
   if (url.username || url.password || url.search || url.hash) {
@@ -95,10 +120,19 @@ async function readSecret(context: PluginContext, reference: string): Promise<st
 
 async function isolatedLoginFingerprint(configDir: string): Promise<string> {
   const credentialFile = join(configDir, ".claude.json");
+  const credentialPath = join(configDir, ".credentials.json");
+  const [claudeSig, credSig] = await Promise.all([
+    statRegularFile(credentialFile),
+    statRegularFile(credentialPath),
+  ]);
+  const cached = isolatedFingerprintCache.get(configDir);
+  if (cached && sameStatSig(cached.claudeJson, claudeSig) && sameStatSig(cached.credentialsJson, credSig)) {
+    return cached.fingerprint;
+  }
+
   let accountIdentity: Record<string, string> = {};
-  try {
-    const stat = await lstat(credentialFile);
-    if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 1_000_000) {
+  if (claudeSig.exists) {
+    try {
       const parsed = JSON.parse(await readFile(credentialFile, "utf8")) as Record<string, unknown>;
       const oauth = typeof parsed.oauthAccount === "object" && parsed.oauthAccount !== null
         ? parsed.oauthAccount as Record<string, unknown>
@@ -106,23 +140,30 @@ async function isolatedLoginFingerprint(configDir: string): Promise<string> {
       for (const key of ["accountUuid", "userID", "userId", "emailAddress", "organizationUuid", "orgUuid"]) {
         if (typeof oauth[key] === "string" && oauth[key]) accountIdentity[key] = oauth[key] as string;
       }
+    } catch {
+      // A signed-in isolated profile may use keychain storage without account metadata here.
     }
-  } catch {
-    // A signed-in isolated profile may use keychain storage without account metadata here.
   }
 
   let credentialDigest = "";
-  try {
-    const credentialPath = join(configDir, ".credentials.json");
-    const stat = await lstat(credentialPath);
-    if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 1_000_000) {
+  if (credSig.exists) {
+    try {
       credentialDigest = sha256(await readFile(credentialPath, "utf8"));
+    } catch {
+      // Keychain-backed credentials have no credentials file.
     }
-  } catch {
-    // Keychain-backed credentials have no credentials file.
   }
-  if (!Object.keys(accountIdentity).length && !credentialDigest) return "isolated-home";
-  return sha256(JSON.stringify({ accountIdentity, credentialDigest }));
+
+  const fingerprint = !Object.keys(accountIdentity).length && !credentialDigest
+    ? "isolated-home"
+    : sha256(JSON.stringify({ accountIdentity, credentialDigest }));
+
+  if (isolatedFingerprintCache.size >= FINGERPRINT_CACHE_MAX && !isolatedFingerprintCache.has(configDir)) {
+    const oldest = isolatedFingerprintCache.keys().next().value;
+    if (oldest !== undefined) isolatedFingerprintCache.delete(oldest);
+  }
+  isolatedFingerprintCache.set(configDir, { claudeJson: claudeSig, credentialsJson: credSig, fingerprint });
+  return fingerprint;
 }
 
 export async function resolveAuth(
@@ -136,7 +177,7 @@ export async function resolveAuth(
   const configDir = join(context.dataDir, "sessions", "claude-home");
   const baseUrl = validateBaseUrl(config.baseUrl);
   let source: AuthResolution["source"] = "isolated-home";
-  let fingerprintSource = await isolatedLoginFingerprint(configDir);
+  let fingerprintSource: string;
   const environment: Record<string, string> = {};
   const secretValues: string[] = [];
 
@@ -175,6 +216,8 @@ export async function resolveAuth(
     environment.ANTHROPIC_API_KEY = config.apiKey;
     secretValues.push(config.apiKey);
     fingerprintSource = `api-key:${sha256(config.apiKey)}`;
+  } else {
+    fingerprintSource = await isolatedLoginFingerprint(configDir);
   }
 
   if (baseUrl) environment.ANTHROPIC_BASE_URL = baseUrl;

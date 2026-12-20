@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { constants as fsConstants, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -10,6 +10,7 @@ const MAX_TTL_DAYS = 365;
 const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 const MAX_LIST_ITEMS = 100_000;
 const MAX_STRING_LENGTH = 16_384;
+const PRUNE_CONCURRENCY = 32;
 
 /** Resolve trusted ancestors before enforcing no-symlink traversal below dataDir. */
 export function canonicalDataDir(dataDir: string): string {
@@ -55,9 +56,10 @@ export type SessionRecord = {
  * validated on every read.
  */
 export class SessionCache {
+  readonly canonicalRoot: string;
   readonly directory: string;
   readonly nativeProjectDirectory: string;
-  private readonly ttlMs: number;
+  readonly ttlMs: number;
 
   constructor(dataDir: string, ttlDays = DEFAULT_TTL_DAYS) {
     if (typeof dataDir !== "string" || dataDir.length === 0) {
@@ -66,14 +68,36 @@ export class SessionCache {
     if (!Number.isFinite(ttlDays) || ttlDays < 1 || ttlDays > MAX_TTL_DAYS) {
       throw new RangeError(`Session cache ttlDays must be between 1 and ${MAX_TTL_DAYS}.`);
     }
-    this.directory = join(canonicalDataDir(dataDir), "sessions");
+    this.canonicalRoot = canonicalDataDir(dataDir);
+    this.directory = join(this.canonicalRoot, "sessions");
     this.nativeProjectDirectory = join(this.directory, "claude-home", "projects", "windline");
     this.ttlMs = ttlDays * 24 * 60 * 60 * 1000;
   }
 
+  /** Internal helper to construct a SessionCache when canonicalRoot is already resolved. */
+  static fromCanonicalRoot(canonicalRoot: string, ttlDays = DEFAULT_TTL_DAYS): SessionCache {
+    if (typeof canonicalRoot !== "string" || canonicalRoot.length === 0) {
+      throw new TypeError("Session cache dataDir must be a non-empty path.");
+    }
+    if (!Number.isFinite(ttlDays) || ttlDays < 1 || ttlDays > MAX_TTL_DAYS) {
+      throw new RangeError(`Session cache ttlDays must be between 1 and ${MAX_TTL_DAYS}.`);
+    }
+    const instance = Object.create(SessionCache.prototype) as {
+      canonicalRoot: string;
+      directory: string;
+      nativeProjectDirectory: string;
+      ttlMs: number;
+    };
+    instance.canonicalRoot = canonicalRoot;
+    instance.directory = join(canonicalRoot, "sessions");
+    instance.nativeProjectDirectory = join(instance.directory, "claude-home", "projects", "windline");
+    instance.ttlMs = ttlDays * 24 * 60 * 60 * 1000;
+    return instance as SessionCache;
+  }
+
   async get(sessionId: string): Promise<SessionRecord | undefined> {
     const path = this.pathFor(sessionId);
-    if (!(await isSafeDirectoryChain(this.directory))) return undefined;
+    if (!(await isSafeDirectoryChain(this.directory, this.canonicalRoot))) return undefined;
 
     let handle;
     try {
@@ -102,7 +126,7 @@ export class SessionCache {
     if (!record) throw new TypeError("Invalid session cache record.");
 
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    if (!(await isSafeDirectoryChain(this.directory))) {
+    if (!(await isSafeDirectoryChain(this.directory, this.canonicalRoot))) {
       throw new Error("Session cache path must be a directory, not a symbolic link.");
     }
     await chmod(this.directory, 0o700);
@@ -132,7 +156,7 @@ export class SessionCache {
 
   async delete(sessionId: string): Promise<void> {
     const path = this.pathFor(sessionId);
-    if (!(await isSafeDirectoryChain(this.directory))) return;
+    if (!(await isSafeDirectoryChain(this.directory, this.canonicalRoot))) return;
     await unlink(path).catch(ignoreMissing);
   }
 
@@ -144,24 +168,40 @@ export class SessionCache {
   }
 
   private async pruneDirectory(directory: string, cutoff: number, accepts: (name: string) => boolean): Promise<void> {
-    if (!(await isSafeDirectoryChain(directory))) return;
-    let names: string[];
+    if (!(await isSafeDirectoryChain(directory, this.canonicalRoot))) return;
+    let entries;
     try {
-      names = await readdir(directory);
+      entries = await readdir(directory, { withFileTypes: true });
     } catch {
       return;
     }
-    await Promise.all(names.filter(accepts).map(async (name) => {
-      const path = join(directory, name);
-      try {
-        const stat = await lstat(path);
-        if (stat.isFile() && !stat.isSymbolicLink() && stat.mtimeMs < cutoff) {
-          await unlink(path).catch(ignoreMissing);
+    const targets: string[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (!accepts(entry.name) || entry.isSymbolicLink() || entry.isDirectory()) continue;
+      targets.push(entry.name);
+    }
+    if (!targets.length) return;
+    let next = 0;
+    const workerCount = Math.min(PRUNE_CONCURRENCY, targets.length);
+    const workers: Promise<void>[] = [];
+    for (let w = 0; w < workerCount; w += 1) {
+      workers.push((async () => {
+        while (next < targets.length) {
+          const name = targets[next++]!;
+          const path = join(directory, name);
+          try {
+            const stat = await lstat(path);
+            if (stat.isFile() && !stat.isSymbolicLink() && stat.mtimeMs < cutoff) {
+              await unlink(path).catch(ignoreMissing);
+            }
+          } catch {
+            // Pruning is best effort; a later call can retry.
+          }
         }
-      } catch {
-        // Pruning is best effort; a later call can retry.
-      }
-    }));
+      })());
+    }
+    await Promise.all(workers);
   }
 
   private pathFor(sessionId: string): string {
@@ -173,6 +213,33 @@ export class SessionCache {
   }
 }
 
+export function hashStableJson(value: unknown): string {
+  const hasher = createHash("sha256");
+  updateStableJson(hasher, value);
+  return hasher.digest("hex");
+}
+
+export function compatibilityKeyWithHashes(args: {
+  model: string;
+  cwd: string;
+  authKeyHash: string;
+  systemPromptHash: string;
+  toolsHash: string;
+  allowNativeTools: boolean;
+  nativeConfig?: { nativeTools: string[]; showSkills: boolean; background: boolean };
+}): string {
+  return hashStableJson({
+    provider: CLAUDE_PROVIDER,
+    model: args.model,
+    cwd: args.cwd,
+    authKey: args.authKeyHash,
+    systemPromptHash: args.systemPromptHash,
+    tools: args.toolsHash,
+    allowNativeTools: args.allowNativeTools,
+    ...(args.nativeConfig ? { nativeConfig: args.nativeConfig } : {}),
+  });
+}
+
 export function compatibilityKey(args: {
   model: string;
   cwd: string;
@@ -182,69 +249,135 @@ export function compatibilityKey(args: {
   allowNativeTools: boolean;
   nativeConfig?: { nativeTools: string[]; showSkills: boolean; background: boolean };
 }): string {
-  return hash(stableJson({
-    provider: CLAUDE_PROVIDER,
+  return compatibilityKeyWithHashes({
     model: args.model,
     cwd: args.cwd,
-    authKey: hash(args.authKey),
+    authKeyHash: hash(args.authKey),
     systemPromptHash: args.systemPromptHash,
-    tools: args.tools,
+    toolsHash: hashStableJson(args.tools),
     allowNativeTools: args.allowNativeTools,
     ...(args.nativeConfig ? { nativeConfig: args.nativeConfig } : {}),
-  }));
+  });
+}
+
+function evaluateResume(
+  record: SessionRecord,
+  handoff: ContextHandoff,
+  compatibility: string,
+  trustedHandoff: boolean,
+): { resumable: false } | { resumable: true; coverageMap: Map<string, { index: number; hash: string }>; servedSet: Set<string>; inputIndex: number } {
+  try {
+    if (!isRecordShape(record) || record.compatibility !== compatibility || (!trustedHandoff && !isHandoffShape(handoff))) {
+      return { resumable: false };
+    }
+
+    const entries = handoff.entries;
+    const positions = new Map<string, { index: number; hash: string }>();
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      if (positions.has(entry.id)) return { resumable: false };
+      positions.set(entry.id, { index, hash: entry.hash });
+    }
+
+    const inputId = handoff.input?.fromEntryId;
+    const inputIndex = inputId !== undefined ? (positions.get(inputId)?.index ?? -1) : -1;
+    if (inputId !== undefined && inputIndex < 0) return { resumable: false };
+
+    const coverageMap = new Map<string, { index: number; hash: string }>();
+    for (let i = 0; i < record.coverage.length; i += 1) {
+      const covered = record.coverage[i]!;
+      if (coverageMap.has(covered.id)) return { resumable: false };
+      coverageMap.set(covered.id, { index: i, hash: covered.hash });
+    }
+
+    let compactionBoundaryIndex = -1;
+    const leading = entries[0];
+    if (leading && matchingOwnCompaction(record, leading)) {
+      for (const part of leading.parts) {
+        if (part.type !== "compaction") continue;
+        const cov = coverageMap.get(part.coversThroughMessageId);
+        if (cov !== undefined && cov.index > compactionBoundaryIndex) {
+          compactionBoundaryIndex = cov.index;
+        }
+      }
+    }
+
+    let lastIndex = -1;
+    for (let i = 0; i < record.coverage.length; i += 1) {
+      const covered = record.coverage[i]!;
+      const current = positions.get(covered.id);
+      if (!current) {
+        if (i <= compactionBoundaryIndex) continue;
+        return { resumable: false };
+      }
+      if (current.hash !== covered.hash || current.index <= lastIndex) return { resumable: false };
+      lastIndex = current.index;
+    }
+
+    if (lastIndex >= 0 && inputIndex <= lastIndex) return { resumable: false };
+
+    const servedSet = new Set(record.served);
+    for (let index = 0; index < lastIndex; index += 1) {
+      const entry = entries[index]!;
+      if (coverageMap.has(entry.id) || wasServedByClaudeSet(servedSet, entry) || matchingOwnCompaction(record, entry)) continue;
+      return { resumable: false };
+    }
+
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      for (const part of entry.parts) {
+        if (part.type !== "compaction") continue;
+        const cov = coverageMap.get(entry.id);
+        const covered = cov !== undefined && cov.hash === entry.hash;
+        if (!covered && (index !== 0 || !matchingOwnCompaction(record, entry))) return { resumable: false };
+      }
+    }
+    return { resumable: true, coverageMap, servedSet, inputIndex: inputId !== undefined ? inputIndex : entries.length };
+  } catch {
+    return { resumable: false };
+  }
+}
+
+/** Single-pass internal planner for prepareTurn so canResume is never run twice. */
+export function planResume(
+  record: SessionRecord | undefined,
+  handoff: ContextHandoff,
+  compatibility: string | undefined,
+  trustedHandoff = false,
+): { canResume: boolean; historyToSend: HandoffEntry[] } {
+  if (!trustedHandoff && !isHandoffShape(handoff)) {
+    return { canResume: false, historyToSend: [] };
+  }
+  if (record && compatibility) {
+    const evaluated = evaluateResume(record, handoff, compatibility, true);
+    if (evaluated.resumable) {
+      const historyToSend: HandoffEntry[] = [];
+      for (let i = 0; i < evaluated.inputIndex; i += 1) {
+        const entry = handoff.entries[i]!;
+        if (
+          isImportableEntry(entry) &&
+          !evaluated.coverageMap.has(entry.id) &&
+          !wasServedByClaudeSet(evaluated.servedSet, entry) &&
+          !matchingOwnCompaction(record, entry)
+        ) {
+          historyToSend.push(entry);
+        }
+      }
+      return { canResume: true, historyToSend };
+    }
+  }
+  const prior = entriesBeforeInput(handoff);
+  const historyToSend: HandoffEntry[] = [];
+  for (let i = 0; i < prior.length; i += 1) {
+    const entry = prior[i]!;
+    if (isImportableEntry(entry)) historyToSend.push(entry);
+  }
+  return { canResume: false, historyToSend };
 }
 
 /** Check that every cached transcript position still agrees with canonical history. */
 export function canResume(record: SessionRecord, handoff: ContextHandoff, compatibility: string): boolean {
-  try {
-    if (!isRecordShape(record) || record.compatibility !== compatibility || !isHandoffShape(handoff) || !validInputBoundary(handoff)) {
-      return false;
-    }
-
-    const positions = new Map<string, { index: number; hash: string }>();
-    for (let index = 0; index < handoff.entries.length; index += 1) {
-      const entry = handoff.entries[index]!;
-      if (positions.has(entry.id)) return false;
-      positions.set(entry.id, { index, hash: entry.hash });
-    }
-
-    let lastIndex = -1;
-    const coveredIds = new Set<string>();
-    for (const covered of record.coverage) {
-      if (coveredIds.has(covered.id)) return false;
-      coveredIds.add(covered.id);
-      const current = positions.get(covered.id);
-      if (!current) {
-        if (wasCoveredByOwnCompaction(record, handoff.entries, covered.id)) continue;
-        return false;
-      }
-      if (current.hash !== covered.hash || current.index <= lastIndex) return false;
-      lastIndex = current.index;
-    }
-
-    const inputIndex = handoff.input
-      ? handoff.entries.findIndex((entry) => entry.id === handoff.input!.fromEntryId)
-      : -1;
-    if (lastIndex >= 0 && inputIndex <= lastIndex) return false;
-
-    for (let index = 0; index < lastIndex; index += 1) {
-      const entry = handoff.entries[index]!;
-      if (coveredIds.has(entry.id) || wasServedByClaude(record, entry) || matchingOwnCompaction(record, entry)) continue;
-      return false;
-    }
-
-    for (let index = 0; index < handoff.entries.length; index += 1) {
-      const entry = handoff.entries[index]!;
-      for (const part of entry.parts) {
-        if (part.type !== "compaction") continue;
-        const covered = record.coverage.some((item) => item.id === entry.id && item.hash === entry.hash);
-        if (!covered && (index !== 0 || !matchingOwnCompaction(record, entry))) return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return evaluateResume(record, handoff, compatibility, false).resumable;
 }
 
 /** Entries before the new input which still need to be supplied to Claude. */
@@ -254,11 +387,7 @@ export function missedHistory(
   compatibility?: string,
 ): HandoffEntry[] {
   if (!isHandoffShape(handoff) || !validInputBoundary(handoff)) return [];
-  const prior = entriesBeforeInput(handoff).filter(isImportableEntry);
-  if (!record || !compatibility || !canResume(record, handoff, compatibility)) return prior;
-
-  const covered = new Set(record.coverage.map((entry) => entry.id));
-  return prior.filter((entry) => !covered.has(entry.id) && !wasServedByClaude(record, entry) && !matchingOwnCompaction(record, entry));
+  return planResume(record, handoff, compatibility, true).historyToSend;
 }
 
 export function entriesBeforeInput(handoff: ContextHandoff): HandoffEntry[] {
@@ -278,25 +407,14 @@ export function isReadableCompaction(entry: HandoffEntry): boolean {
   return entry.parts.some((part) => part.type === "compaction" && typeof part.summary === "string" && part.summary.length > 0);
 }
 
-function wasServedByClaude(record: SessionRecord, entry: HandoffEntry): boolean {
-  return entry.origin?.provider === CLAUDE_PROVIDER && typeof entry.origin.runId === "string" && record.served.includes(entry.origin.runId);
+function wasServedByClaudeSet(servedSet: ReadonlySet<string>, entry: HandoffEntry): boolean {
+  return entry.origin?.provider === CLAUDE_PROVIDER && typeof entry.origin.runId === "string" && servedSet.has(entry.origin.runId);
 }
 
 function matchingOwnCompaction(record: SessionRecord, entry: HandoffEntry): boolean {
   return entry.parts.some((part) => part.type === "compaction" && part.owner === "harness" && part.provider === CLAUDE_PROVIDER &&
     record.compactions.some((report) => report.owner === "harness" && report.provider === CLAUDE_PROVIDER &&
       report.coversThroughMessageId === part.coversThroughMessageId && (report.summary ?? null) === (part.summary ?? null)));
-}
-
-function wasCoveredByOwnCompaction(record: SessionRecord, entries: HandoffEntry[], missingId: string): boolean {
-  const seenIndex = record.coverage.findIndex((entry) => entry.id === missingId);
-  const leading = entries[0];
-  if (seenIndex < 0 || !leading || !matchingOwnCompaction(record, leading)) return false;
-  return leading.parts.some((part) => {
-    if (part.type !== "compaction") return false;
-    const boundaryIndex = record.coverage.findIndex((entry) => entry.id === part.coversThroughMessageId);
-    return boundaryIndex >= 0 && seenIndex <= boundaryIndex;
-  });
 }
 
 function validInputBoundary(handoff: ContextHandoff): boolean {
@@ -332,24 +450,46 @@ function isOwnCompaction(value: unknown): value is CompactionReport {
 
 function parseRecord(value: unknown): SessionRecord | undefined {
   if (!isRecordShape(value)) return undefined;
-  const strings = [value.nativeSessionId, value.compatibility, value.model, value.cwd,
-    ...value.coverage.flatMap(({ id, hash }) => [id, hash]), ...value.served];
-  if (strings.some((item) => item.length > MAX_STRING_LENGTH) ||
-      value.compactions.some((item) => item.coversThroughMessageId.length > MAX_STRING_LENGTH ||
-        (typeof item.summary === "string" && item.summary.length > MAX_STRING_LENGTH))) return undefined;
+  if (
+    value.nativeSessionId.length > MAX_STRING_LENGTH ||
+    value.compatibility.length > MAX_STRING_LENGTH ||
+    value.model.length > MAX_STRING_LENGTH ||
+    value.cwd.length > MAX_STRING_LENGTH
+  ) return undefined;
+  const coverage: CoveredEntry[] = new Array(value.coverage.length);
+  for (let i = 0; i < value.coverage.length; i += 1) {
+    const entry = value.coverage[i]!;
+    if (entry.id.length > MAX_STRING_LENGTH || entry.hash.length > MAX_STRING_LENGTH) return undefined;
+    coverage[i] = { id: entry.id, hash: entry.hash, imported: entry.imported };
+  }
+  const served: string[] = new Array(value.served.length);
+  for (let i = 0; i < value.served.length; i += 1) {
+    const item = value.served[i]!;
+    if (item.length > MAX_STRING_LENGTH) return undefined;
+    served[i] = item;
+  }
+  const compactions: CompactionReport[] = new Array(value.compactions.length);
+  for (let i = 0; i < value.compactions.length; i += 1) {
+    const item = value.compactions[i]!;
+    if (
+      item.coversThroughMessageId.length > MAX_STRING_LENGTH ||
+      (typeof item.summary === "string" && item.summary.length > MAX_STRING_LENGTH)
+    ) return undefined;
+    compactions[i] = {
+      owner: "harness",
+      provider: CLAUDE_PROVIDER,
+      ...(item.summary === undefined ? {} : { summary: item.summary }),
+      coversThroughMessageId: item.coversThroughMessageId,
+    };
+  }
   return {
     nativeSessionId: value.nativeSessionId,
     compatibility: value.compatibility,
     model: value.model,
     cwd: value.cwd,
-    coverage: value.coverage.map((entry) => ({ id: entry.id, hash: entry.hash, imported: entry.imported })),
-    served: [...value.served],
-    compactions: value.compactions.map((item) => ({
-      owner: "harness",
-      provider: CLAUDE_PROVIDER,
-      ...(item.summary === undefined ? {} : { summary: item.summary }),
-      coversThroughMessageId: item.coversThroughMessageId,
-    })),
+    coverage,
+    served,
+    compactions,
     ...(value.contextTokens === undefined ? {} : { contextTokens: value.contextTokens }),
     ...(value.contextWindow === undefined ? {} : { contextWindow: value.contextWindow }),
   };
@@ -363,18 +503,63 @@ function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (isObject(value)) {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+function updateStableJson(hasher: Hash, value: unknown): void {
+  if (Array.isArray(value)) {
+    hasher.update("[");
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) hasher.update(",");
+      updateStableJson(hasher, value[i]);
+    }
+    hasher.update("]");
+    return;
   }
-  return JSON.stringify(value) ?? "null";
+  if (isObject(value)) {
+    const keys = Object.keys(value).sort();
+    hasher.update("{");
+    for (let i = 0; i < keys.length; i += 1) {
+      if (i > 0) hasher.update(",");
+      const key = keys[i]!;
+      hasher.update(JSON.stringify(key));
+      hasher.update(":");
+      updateStableJson(hasher, value[key]);
+    }
+    hasher.update("}");
+    return;
+  }
+  hasher.update(JSON.stringify(value) ?? "null");
 }
 
 function isObject(value: unknown): value is Record<string, any> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+export function directoryChainFrom(target: string, root?: string): string[] {
+  const absolute = resolve(target);
+  if (root) {
+    const canonicalRoot = resolve(root);
+    if (absolute === canonicalRoot) return [canonicalRoot];
+    const prefix = canonicalRoot.endsWith("/") ? canonicalRoot : `${canonicalRoot}/`;
+    if (absolute.startsWith(prefix)) {
+      const relative = absolute.slice(prefix.length).split("/").filter(Boolean);
+      const chain: string[] = [canonicalRoot];
+      let current = canonicalRoot;
+      for (const part of relative) {
+        current = join(current, part);
+        chain.push(current);
+      }
+      return chain;
+    }
+  }
+  const parts = absolute.split("/").filter(Boolean);
+  const chain: string[] = [];
+  let current = absolute.startsWith("/") ? "/" : "";
+  for (const part of parts) {
+    current = current ? join(current, part) : part;
+    chain.push(current);
+  }
+  return chain;
 }
 
 async function isSafeDirectory(path: string): Promise<boolean> {
@@ -386,13 +571,10 @@ async function isSafeDirectory(path: string): Promise<boolean> {
   }
 }
 
-async function isSafeDirectoryChain(path: string): Promise<boolean> {
-  const absolute = resolve(path);
-  const parts = absolute.split("/").filter(Boolean);
-  let current = "/";
-  for (const part of parts) {
-    current = join(current, part);
-    if (!(await isSafeDirectory(current))) return false;
+async function isSafeDirectoryChain(path: string, root?: string): Promise<boolean> {
+  const chain = directoryChainFrom(path, root);
+  for (let i = 0; i < chain.length; i += 1) {
+    if (!(await isSafeDirectory(chain[i]!))) return false;
   }
   return true;
 }

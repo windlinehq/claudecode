@@ -39,19 +39,25 @@ const inferenceEventSchemas = {
 const methodNames = ["getCapabilities", "listModels", "run"] as const satisfies ReadonlyArray<keyof InferenceScopeProvider>;
 let runtime: ClaudeCodeRuntime | undefined;
 
-const inferenceScope = new Proxy(Object.create(null) as InferenceScopeProvider, {
-  ownKeys: () => [...methodNames],
-  getOwnPropertyDescriptor(_target, property) {
-    if (typeof property !== "string" || !methodNames.includes(property as typeof methodNames[number])) return undefined;
-    return {
+const scopeDescriptors = new Map<string, PropertyDescriptor>(
+  methodNames.map((method) => [
+    method,
+    {
       configurable: true,
       enumerable: true,
       value: (...args: unknown[]) => {
         if (!runtime) throw new Error("windline-claudecode has not finished initializing.");
-        const implementation = runtime.scope()[property as keyof InferenceScopeProvider] as (...values: unknown[]) => unknown;
+        const implementation = runtime.scope()[method] as (...values: unknown[]) => unknown;
         return implementation(...args);
       },
-    };
+    },
+  ]),
+);
+
+const inferenceScope = new Proxy(Object.create(null) as InferenceScopeProvider, {
+  ownKeys: () => [...methodNames],
+  getOwnPropertyDescriptor(_target, property) {
+    return typeof property === "string" ? scopeDescriptors.get(property) : undefined;
   },
 });
 

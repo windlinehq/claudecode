@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { ContextHandoff, HandoffEntry, HandoffEntryPart, ToolResultPart } from "@windline/sdk";
 import { renderHistoryEntry, type SelectedHistory } from "./handoff.js";
-import { canonicalDataDir, CLAUDE_PROVIDER } from "./session-cache.js";
+import { canonicalDataDir, CLAUDE_PROVIDER, directoryChainFrom } from "./session-cache.js";
 
 export const CLAUDE_CODE_PROJECT_DIR_NAME = "windline";
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
@@ -37,13 +37,25 @@ export function nativeSessionPath(dataDir: string, nativeSessionId: string): str
   return join(claudeConfigDir(dataDir), "projects", CLAUDE_CODE_PROJECT_DIR_NAME, `${nativeSessionId}.jsonl`);
 }
 
+function nativeProjectDirFromRoot(canonicalRoot: string): string {
+  return join(canonicalRoot, "sessions", "claude-home", "projects", CLAUDE_CODE_PROJECT_DIR_NAME);
+}
+
 /** Check that a cached native-session transcript still exists as a regular file. */
 export async function hasNativeSession(dataDir: string, nativeSessionId: string): Promise<boolean> {
-  let path: string;
   try {
-    path = nativeSessionPath(dataDir, nativeSessionId);
-    if (!(await hasSafeDirectoryChain(dirname(path)))) return false;
-    const stat = await lstat(path);
+    return await hasNativeSessionFromRoot(canonicalDataDir(dataDir), nativeSessionId);
+  } catch {
+    return false;
+  }
+}
+
+export async function hasNativeSessionFromRoot(canonicalRoot: string, nativeSessionId: string): Promise<boolean> {
+  try {
+    if (!isUuid(nativeSessionId)) return false;
+    const directory = nativeProjectDirFromRoot(canonicalRoot);
+    if (!(await hasSafeDirectoryChain(directory, canonicalRoot))) return false;
+    const stat = await lstat(join(directory, `${nativeSessionId}.jsonl`));
     return stat.isFile() && !stat.isSymbolicLink() && stat.size > 0;
   } catch {
     return false;
@@ -53,16 +65,19 @@ export async function hasNativeSession(dataDir: string, nativeSessionId: string)
 /** Write a minimal, linear Claude Code transcript for a new SDK resume. */
 export async function writeSessionHistory(args: {
   dataDir: string;
+  canonicalRoot?: string;
   cwd: string;
   handoff: ContextHandoff;
   selected: SelectedHistory;
   nativeSessionId?: string;
 }): Promise<WrittenSession> {
   const nativeSessionId = args.nativeSessionId ?? randomUUID();
+  if (!isUuid(nativeSessionId)) throw new TypeError("Native Claude session ID must be a UUID.");
   const cwd = resolve(args.cwd);
-  const path = nativeSessionPath(args.dataDir, nativeSessionId);
-  const directory = join(claudeConfigDir(args.dataDir), "projects", CLAUDE_CODE_PROJECT_DIR_NAME);
-  await ensureDirectory(directory);
+  const root = args.canonicalRoot ?? canonicalDataDir(args.dataDir);
+  const directory = nativeProjectDirFromRoot(root);
+  const path = join(directory, `${nativeSessionId}.jsonl`);
+  await ensureDirectory(directory, root);
 
   const lines = buildTranscript(args.handoff, args.selected, nativeSessionId, cwd);
   if (!lines.length) throw new Error("Cannot write an empty Claude session transcript.");
@@ -98,11 +113,19 @@ export async function writeSessionHistory(args: {
 
 export async function removeNativeSession(dataDir: string, nativeSessionId: string): Promise<void> {
   if (!isUuid(nativeSessionId)) return;
-  const path = nativeSessionPath(dataDir, nativeSessionId);
   try {
-    const parent = join(claudeConfigDir(dataDir), "projects", CLAUDE_CODE_PROJECT_DIR_NAME);
-    if (!(await hasSafeDirectoryChain(parent))) return;
-    await unlink(path).catch(ignoreMissing);
+    await removeNativeSessionFromRoot(canonicalDataDir(dataDir), nativeSessionId);
+  } catch {
+    // Missing or unsafe paths are already unusable as resumable sessions.
+  }
+}
+
+export async function removeNativeSessionFromRoot(canonicalRoot: string, nativeSessionId: string): Promise<void> {
+  if (!isUuid(nativeSessionId)) return;
+  try {
+    const parent = nativeProjectDirFromRoot(canonicalRoot);
+    if (!(await hasSafeDirectoryChain(parent, canonicalRoot))) return;
+    await unlink(join(parent, `${nativeSessionId}.jsonl`)).catch(ignoreMissing);
   } catch {
     // Missing or unsafe paths are already unusable as resumable sessions.
   }
@@ -195,9 +218,9 @@ function buildTranscript(
     }
 
     if (entry.role === "assistant") {
-      const blocks = assistantBlocks(entry, ownProvider, toolCalls, generatedIds);
+      const { blocks, sourceCallIds } = assistantBlocks(entry, ownProvider, toolCalls, generatedIds);
       const messageId = `msg_${randomUUID().replaceAll("-", "")}`;
-      const stopReason = blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";
+      const stopReason = sourceCallIds.length > 0 ? "tool_use" : "end_turn";
       if (!blocks.length) {
         append("assistant", { message: assistantMessage(handoff, entry, [{ type: "text", text: renderHistoryEntry(entry) }], "end_turn", messageId) });
         continue;
@@ -205,10 +228,8 @@ function buildTranscript(
       const uuid = append("assistant", {
         message: assistantMessage(handoff, entry, blocks, stopReason, messageId),
       });
-      for (const block of blocks) {
-        if (block.type !== "tool_use") continue;
-        const sourceCallId = findSourceCallId(entry, block, generatedIds);
-        if (sourceCallId) callAssistantEntries.set(sourceCallId, uuid);
+      for (let i = 0; i < sourceCallIds.length; i += 1) {
+        callAssistantEntries.set(sourceCallIds[i]!, uuid);
       }
       continue;
     }
@@ -229,40 +250,41 @@ function buildTranscript(
   return result;
 }
 
+type PairedCallInfo = { nativeName: string; input: Record<string, unknown> };
+
 function assistantBlocks(
   entry: HandoffEntry,
   ownProvider: boolean,
-  pairedCalls: Set<string>,
+  pairedCalls: Map<string, PairedCallInfo>,
   generatedIds: Map<string, string>,
-): JsonBlock[] {
-  if (!ownProvider) return [{ type: "text", text: renderHistoryEntry(entry) }];
+): { blocks: JsonBlock[]; sourceCallIds: string[] } {
+  if (!ownProvider) return { blocks: [{ type: "text", text: renderHistoryEntry(entry) }], sourceCallIds: [] };
   const blocks: JsonBlock[] = [];
+  const sourceCallIds: string[] = [];
   for (const part of entry.parts) {
     if (part.type === "text") blocks.push({ type: "text", text: part.text });
     else if (part.type === "tool_result") blocks.push({ type: "text", text: renderLabeledPart(entry, part) });
-    else if (part.type === "tool_call" && pairedCalls.has(part.callId)) {
-      const name = part.mediation === "native" ? part.name : nativeToolName(part.name);
-      const input = jsonSafe(part.input);
-      if (isValidNativeToolName(name) && isObject(input)) {
+    else if (part.type === "tool_call") {
+      const paired = pairedCalls.get(part.callId);
+      if (paired) {
         const id = syntheticToolId(part.callId, generatedIds);
-        blocks.push({ type: "tool_use", id, name, input });
+        blocks.push({ type: "tool_use", id, name: paired.nativeName, input: paired.input });
+        sourceCallIds.push(part.callId);
       } else {
         blocks.push({ type: "text", text: renderLabeledPart(entry, part) });
       }
     } else if (part.type === "reasoning") {
       // Reasoning is never written to synthesized transcripts.
-    } else if (part.type === "tool_call") {
-      blocks.push({ type: "text", text: renderLabeledPart(entry, part) });
     }
   }
   if (!blocks.length) blocks.push({ type: "text", text: renderHistoryEntry(entry) });
-  return blocks;
+  return { blocks, sourceCallIds };
 }
 
 function userBlocks(
   entry: HandoffEntry,
   ownProvider: boolean,
-  pairedCalls: Set<string>,
+  pairedCalls: Map<string, PairedCallInfo>,
   generatedIds: Map<string, string>,
   callAssistantEntries: Map<string, string>,
 ): { block: JsonBlock; sourceToolAssistantUUID?: string }[] {
@@ -322,7 +344,7 @@ function assistantMessage(
   };
 }
 
-function pairedToolCalls(allEntries: HandoffEntry[], selectedEntries: HandoffEntry[]): Set<string> {
+function pairedToolCalls(allEntries: HandoffEntry[], selectedEntries: HandoffEntry[]): Map<string, PairedCallInfo> {
   type CallOccurrence = { entry: HandoffEntry; index: number; part: Extract<HandoffEntryPart, { type: "tool_call" }> };
   type ResultOccurrence = { entry: HandoffEntry; index: number; part: Extract<HandoffEntryPart, { type: "tool_result" }> };
   const calls = new Map<string, CallOccurrence[]>();
@@ -344,7 +366,7 @@ function pairedToolCalls(allEntries: HandoffEntry[], selectedEntries: HandoffEnt
     }
   }
 
-  const paired = new Set<string>();
+  const paired = new Map<string, PairedCallInfo>();
   for (const [callId, callOccurrences] of calls) {
     const resultOccurrences = results.get(callId) ?? [];
     if (callOccurrences.length !== 1 || resultOccurrences.length !== 1) continue;
@@ -360,10 +382,22 @@ function pairedToolCalls(allEntries: HandoffEntry[], selectedEntries: HandoffEnt
         (call.part.mediation !== undefined && call.part.mediation !== "windline" && call.part.mediation !== "native")) continue;
 
     const nativeName = call.part.mediation === "native" ? call.part.name : nativeToolName(call.part.name);
-    const input = jsonSafe(call.part.input);
-    if (!isValidNativeToolName(nativeName) || !isObject(input) ||
-        safeJson(input).length > MAX_TOOL_ARGUMENT_CHARS) continue;
-    paired.add(callId);
+    if (!isValidNativeToolName(nativeName)) continue;
+    let serialized: string | undefined;
+    try {
+      serialized = JSON.stringify(call.part.input);
+    } catch {
+      continue;
+    }
+    if (serialized === undefined || serialized.length > MAX_TOOL_ARGUMENT_CHARS || serialized.charCodeAt(0) !== 123) continue;
+    let input: unknown;
+    try {
+      input = JSON.parse(serialized);
+    } catch {
+      continue;
+    }
+    if (!isObject(input)) continue;
+    paired.set(callId, { nativeName, input });
   }
   return paired;
 }
@@ -383,13 +417,6 @@ function nativeToolName(name: string): string {
 
 function isValidNativeToolName(name: string): boolean {
   return /^[A-Za-z0-9_.-]{1,128}$/.test(name);
-}
-
-function findSourceCallId(entry: HandoffEntry, block: JsonToolUseBlock, ids: Map<string, string>): string | undefined {
-  for (const part of entry.parts) {
-    if (part.type === "tool_call" && ids.get(part.callId) === block.id) return part.callId;
-  }
-  return undefined;
 }
 
 function toolResultText(content: ToolResultPart[]): string | JsonTextBlock[] {
@@ -435,10 +462,19 @@ function safeLabel(value: string): string {
   return value.replace(/[\r\n\t\0]/g, " ").slice(0, 2_000);
 }
 
-function ensureDirectory(path: string): Promise<void> {
-  const components = directoryChain(path);
-  return components.reduce(async (prior, directory) => {
-    await prior;
+async function ensureDirectory(path: string, root?: string): Promise<void> {
+  const components = directoryChainFrom(path, root);
+  for (let i = 0; i < components.length; i += 1) {
+    const directory = components[i]!;
+    try {
+      const stat = await lstat(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new Error("Claude session directory must not be a symbolic link.");
+      }
+      continue;
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+    }
     try {
       await mkdir(directory, { mode: 0o700 });
     } catch (error) {
@@ -448,25 +484,14 @@ function ensureDirectory(path: string): Promise<void> {
     if (!stat.isDirectory() || stat.isSymbolicLink()) {
       throw new Error("Claude session directory must not be a symbolic link.");
     }
-  }, Promise.resolve());
-}
-
-function directoryChain(target: string): string[] {
-  const root = resolve(target);
-  const parts = root.split("/").filter(Boolean);
-  const directories: string[] = [];
-  let current = root.startsWith("/") ? "/" : "";
-  for (const part of parts) {
-    current = current ? join(current, part) : part;
-    directories.push(current);
   }
-  return directories;
 }
 
-async function hasSafeDirectoryChain(path: string): Promise<boolean> {
-  for (const directory of directoryChain(path)) {
+async function hasSafeDirectoryChain(path: string, root?: string): Promise<boolean> {
+  const components = directoryChainFrom(path, root);
+  for (let i = 0; i < components.length; i += 1) {
     try {
-      const stat = await lstat(directory);
+      const stat = await lstat(components[i]!);
       if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
     } catch {
       return false;
@@ -484,15 +509,6 @@ async function syncDirectory(path: string): Promise<void> {
     // Some filesystems do not support fsync on directories.
   } finally {
     await handle?.close().catch(() => undefined);
-  }
-}
-
-function jsonSafe(value: unknown): unknown {
-  try {
-    const text = JSON.stringify(value);
-    return text === undefined ? null : JSON.parse(text);
-  } catch {
-    return null;
   }
 }
 

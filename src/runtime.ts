@@ -35,22 +35,31 @@ import type { PluginContext } from "@windline/sdk";
 import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import type { MessageParam } from "@anthropic-ai/sdk/resources";
 import { validateClaudeCodeConfig } from "./config.js";
-import { DEFAULT_SESSION_CACHE_TTL_DAYS, prepareTurn } from "./session.js";
+import { DEFAULT_SESSION_CACHE_TTL_DAYS, prepareTurnInternal } from "./session.js";
+import { canonicalDataDir } from "./session-cache.js";
 import { type AuthResolution, type ClaudeCodeConfig, minimalEnvironment, resolveAuth } from "./auth.js";
 import { ClaudeCodeError, errorForSdkFailure, isResumeFailure, toInferenceError } from "./errors.js";
 import { fetchModels, type QueryFactory } from "./models.js";
 import { makeToolServer, windlineToolNames } from "./tools.js";
-import { compileSchema, isObject, normalizeOutputSchema, readToolSpecs, validateRequest } from "./validation.js";
+import {
+  isObject,
+  normalizeOutputSchema,
+  readToolSpecs,
+  validateEditableFields,
+  validateRequestWithArtifacts,
+  type ValidatedRequestArtifacts,
+} from "./validation.js";
 
 const PROVIDER = "windline-claudecode";
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const PROGRESS_EVENTS = new Set(["text_delta", "reasoning_delta", "tool_call_start", "tool_call_end"]);
 const FAILED_TERMINAL_REASONS = new Set([
   "prompt_too_long", "image_error", "blocking_limit", "five_hour_line_reached", "rapid_refill_breaker",
   "model_error", "api_error", "malformed_tool_use_exhausted", "max_turns", "budget_exhausted",
   "structured_output_retry_exhausted", "turn_setup_failed", "tool_deferred_unavailable",
 ]);
 
-type PreparedTurn = Awaited<ReturnType<typeof prepareTurn>>;
+type PreparedTurn = Awaited<ReturnType<typeof prepareTurnInternal>>;
 
 type QueryAttempt = {
   content: string | MessageParam["content"];
@@ -215,6 +224,10 @@ export class ClaudeCodeRuntime {
   private stopConfigChange?: () => void;
   private closed = false;
   private modelCache?: { loadedAt: number; authKey: string; models: ModelInfo[] };
+  private readonly inFlightModels = new Map<string, { promise: Promise<ModelInfo[]>; controller: AbortController; waiters: number }>();
+  private configGeneration = 0;
+  private cachedScope?: InferenceScopeProvider;
+  private canonicalRoot?: string;
   private readonly activeQueries = new Set<Query>();
   private readonly activeControllers = new Set<AbortController>();
   private readonly queryDrainWaiters = new Set<() => void>();
@@ -232,9 +245,11 @@ export class ClaudeCodeRuntime {
     this.validateConfig(this.config);
     this.login = new NativeLogin(context, ["sessions", "claude-home", ".credentials.json"], hasExplicitAuth(this.config));
     await this.ensureRuntimeDirectories(context.dataDir);
+    this.canonicalRoot = canonicalDataDir(context.dataDir);
     this.stopConfigChange = context.config.onChange((next) => {
       this.config = next as ClaudeCodeConfig;
       this.validateConfig(this.config);
+      this.configGeneration += 1;
       this.modelCache = undefined;
     });
   }
@@ -265,6 +280,8 @@ export class ClaudeCodeRuntime {
     this.stopConfigChange?.();
     this.stopConfigChange = undefined;
     this.modelCache = undefined;
+    for (const entry of this.inFlightModels.values()) entry.controller.abort();
+    this.inFlightModels.clear();
     for (const controller of this.activeControllers) controller.abort();
     for (const query of this.activeQueries) {
       try { query.close(); } catch { /* Shutdown continues after an SDK close error. */ }
@@ -285,11 +302,11 @@ export class ClaudeCodeRuntime {
   }
 
   scope(): InferenceScopeProvider {
-    return {
+    return (this.cachedScope ??= {
       getCapabilities: (call) => this.getCapabilities(call),
       listModels: (call) => this.listModels(call),
       run: (call, req, opts) => this.run(call, req, opts),
-    };
+    });
   }
 
   private validateConfig(config: ClaudeCodeConfig): void {
@@ -486,7 +503,7 @@ export class ClaudeCodeRuntime {
       const validatedOptions: InferenceRunOptions = options.tools
         ? { ...eventOptions, tools: { list: () => toolSpecs, call: options.tools.call.bind(options.tools) } }
         : eventOptions;
-      validateRequest(original, validatedOptions);
+      const artifacts = validateRequestWithArtifacts(original, validatedOptions, toolSpecs);
       const config = this.config;
       const configOptions = this.runtimeOptions(config);
       const eligibleNativeTools = original.allowNativeTools === true ? this.nativeToolNames(configOptions) : [];
@@ -524,8 +541,8 @@ export class ClaudeCodeRuntime {
         if (Object.hasOwn(data, "fast")) effective.fast = data.fast as boolean | undefined;
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
-          validateRequest(effective, validatedOptions);
-          result = await this.login.use(() => this.executeRun(effective, validatedOptions, toolSpecs, eligibleNativeTools, configOptions, config));
+          validateEditableFields(effective);
+          result = await this.login.use(() => this.executeRun(effective, validatedOptions, toolSpecs, eligibleNativeTools, configOptions, config, artifacts));
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -562,6 +579,7 @@ export class ClaudeCodeRuntime {
     eligibleNativeTools: string[],
     configOptions: ReturnType<ClaudeCodeRuntime["runtimeOptions"]>,
     config: ClaudeCodeConfig,
+    artifacts: ValidatedRequestArtifacts,
   ): Promise<InferenceRunResult> {
     const controller = new AbortController();
     this.activeControllers.add(controller);
@@ -573,8 +591,6 @@ export class ClaudeCodeRuntime {
     try {
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const cwd = req.workspaceDir ? resolve(req.workspaceDir) : join(this.context!.dataDir, "scratch", "home");
-      if (req.workspaceDir) await this.validateWorkspaceDir(req.workspaceDir);
-      if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const auth = await resolveAuth(this.context!, config);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const models = await this.getModels(auth, controller.signal, config);
@@ -602,10 +618,25 @@ export class ClaudeCodeRuntime {
           sessionCacheTtlDays: configOptions.sessionCacheTtlDays,
         },
       };
-      prepared = await prepareTurn(prepareArgs);
+      prepared = await prepareTurnInternal(prepareArgs, {
+        trustedRequest: true,
+        ...(this.canonicalRoot ? { canonicalRoot: this.canonicalRoot } : {}),
+        ...(options.tools ? { toolSpecs } : {}),
+      });
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const outputValidator = req.outputSchema ? compileSchema(req.outputSchema) : undefined;
-      const queryOptions = await this.baseOptions(auth, this.context!.dataDir, cwd, controller, req, effortUsed, model, config, systemPromptMode);
+      const outputValidator = artifacts.outputValidator;
+      const queryOptions = await this.baseOptions(
+        auth,
+        this.context!.dataDir,
+        cwd,
+        controller,
+        req,
+        effortUsed,
+        model,
+        config,
+        systemPromptMode,
+        artifacts.normalizedOutputSchema,
+      );
       queryOptions.env = {
         ...queryOptions.env,
         ENABLE_TOOL_SEARCH: nativeTools.includes("ToolSearch") ? "true" : "false",
@@ -620,7 +651,7 @@ export class ClaudeCodeRuntime {
       let attemptResult: AttemptResult;
       const resumeProgress = { hasOutputOrToolCall: false };
       try {
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, eligibleNativeTools, options, controller.signal, effortUsed, outputValidator, resumeProgress, toolSpecs, model);
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, eligibleNativeTools, options, controller.signal, effortUsed, outputValidator, resumeProgress, toolSpecs, model, artifacts.toolValidators);
       } catch (error) {
         if (!attempt.resume || controller.signal.aborted || !isResumeFailure(error)) throw error;
         if (resumeProgress.hasOutputOrToolCall) {
@@ -629,7 +660,7 @@ export class ClaudeCodeRuntime {
         this.warn("Native session resume failed before output. Retrying with handoff history.");
         const fallback = await prepared.fallback();
         attempt = { content: fallback.content, ...(fallback.sessionId ? { sessionId: fallback.sessionId } : {}) };
-        attemptResult = await this.runAttempt(attempt, queryOptions, req, eligibleNativeTools, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs, model);
+        attemptResult = await this.runAttempt(attempt, queryOptions, req, eligibleNativeTools, options, controller.signal, effortUsed, outputValidator, { hasOutputOrToolCall: false }, toolSpecs, model, artifacts.toolValidators);
       }
 
       if (attemptResult.result.reason === "stop" || attemptResult.result.reason === "length") {
@@ -665,19 +696,20 @@ export class ClaudeCodeRuntime {
     progress: { hasOutputOrToolCall: boolean },
     toolSpecs: readonly InferenceToolSpec[],
     modelInfo: ModelInfo | undefined,
+    toolValidators: ReadonlyMap<string, (value: unknown) => boolean>,
   ): Promise<AttemptResult> {
     if (signal.aborted) return { result: { reason: "cancelled", text: "" } };
     const requestApproval = runOptions.requestApproval;
     const allowedNativeTools = requestApproval ? eligibleNativeTools : [];
     const nativeApprovalIds = new Set<string>();
     const emit = (event: InferenceStreamEvent) => {
-      if (["text_delta", "reasoning_delta", "tool_call_start", "tool_call_end"].includes(event.type)) progress.hasOutputOrToolCall = true;
+      if (!progress.hasOutputOrToolCall && PROGRESS_EVENTS.has(event.type)) progress.hasOutputOrToolCall = true;
       if (event.type === "tool_call_end" && event.mediation === "windline" && event.result.isError && !event.result.cancelled) {
         this.warn("Windline tool call failed.");
       }
       runOptions.onEvent?.(event);
     };
-    const server = makeToolServer(runOptions.tools, emit, signal, toolSpecs);
+    const server = makeToolServer(runOptions.tools, emit, signal, toolSpecs, toolValidators);
     const canUseTool: Options["canUseTool"] = requestApproval
       ? async (toolName, input, permission) => {
           const toolUseID = typeof permission?.toolUseID === "string" ? permission.toolUseID : "";
@@ -957,11 +989,78 @@ export class ClaudeCodeRuntime {
   }
 
   private async getModels(auth: AuthResolution, signal?: AbortSignal, config = this.config): Promise<ModelInfo[]> {
+    if (signal?.aborted) return [];
     if (this.modelCache && this.modelCache.authKey === auth.fingerprint && Date.now() - this.modelCache.loadedAt < 60_000) return this.modelCache.models;
-    const options = await this.baseOptions(auth, this.context!.dataDir, this.context!.dataDir, undefined, undefined, undefined, undefined, config);
-    const models = await fetchModels((params) => this.trackQuery(params), options, signal, (query) => this.removeQuery(query));
-    if (!this.closed && !signal?.aborted && models.length > 0) this.modelCache = { loadedAt: Date.now(), authKey: auth.fingerprint, models };
-    return models;
+    const generation = this.configGeneration;
+    const key = `${generation}\u0000${auth.fingerprint}`;
+    let entry = this.inFlightModels.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const promise = (async () => {
+        const options = await this.baseOptions(auth, this.context!.dataDir, this.context!.dataDir, undefined, undefined, undefined, undefined, config);
+        const models = await fetchModels((params) => this.trackQuery(params), options, controller.signal, (query) => this.removeQuery(query));
+        if (!this.closed && !controller.signal.aborted && generation === this.configGeneration && models.length > 0) {
+          this.modelCache = { loadedAt: Date.now(), authKey: auth.fingerprint, models };
+        }
+        return models;
+      })();
+      entry = { promise, controller, waiters: 0 };
+      this.inFlightModels.set(key, entry);
+      const currentEntry = entry;
+      void promise.finally(() => {
+        if (this.inFlightModels.get(key) === currentEntry) this.inFlightModels.delete(key);
+      }).catch(() => undefined);
+    }
+
+    const active = entry;
+    active.waiters += 1;
+    let released = false;
+    const release = (abortIfEmpty: boolean) => {
+      if (released) return;
+      released = true;
+      active.waiters -= 1;
+      if (abortIfEmpty && active.waiters === 0) active.controller.abort();
+    };
+
+    if (!signal) {
+      try {
+        return await active.promise;
+      } finally {
+        release(false);
+      }
+    }
+
+    return await new Promise<ModelInfo[]>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        release(true);
+        resolvePromise([]);
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      active.promise.then(
+        (models) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          release(false);
+          resolvePromise(models);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          release(false);
+          rejectPromise(error);
+        },
+      );
+    });
   }
 
   private async baseOptions(
@@ -974,6 +1073,7 @@ export class ClaudeCodeRuntime {
     modelInfo?: ModelInfo,
     config = this.config,
     systemPromptMode = this.runtimeOptions(config).systemPromptMode,
+    normalizedOutputSchema?: Record<string, unknown>,
   ): Promise<Options> {
     const configDir = auth.configDir;
     const scratchDir = this.scratchDir ?? join(dataDir, "scratch");
@@ -1010,7 +1110,7 @@ export class ClaudeCodeRuntime {
       settingsDelivery: "initialize",
       model: req?.model,
       ...(effortUsed ? { effort: effortUsed } : {}),
-      ...(req?.outputSchema ? { outputFormat: { type: "json_schema", schema: normalizeOutputSchema(req.outputSchema) } } : {}),
+      ...(req?.outputSchema ? { outputFormat: { type: "json_schema", schema: normalizedOutputSchema ?? normalizeOutputSchema(req.outputSchema) } } : {}),
       ...(modelInfo?.metadata?.supportsAdaptiveThinking === true ? { thinking: { type: "adaptive", display: "summarized" } } : {}),
       includePartialMessages: true,
       verbatimPrompts: true,

@@ -1,20 +1,40 @@
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import type { ContextHandoff, InferenceRunOptions, InferenceRunRequest } from "@windline/sdk";
-import { inferenceError, prependHistory, selectHistory, turnContent, type ClaudeContent, type SelectedHistory } from "./handoff.js";
+import type { ContextHandoff, InferenceRunOptions, InferenceRunRequest, InferenceToolSpec } from "@windline/sdk";
+import {
+  inferenceError,
+  prependHistory,
+  selectHistoryInternal,
+  turnContentInternal,
+  type ClaudeContent,
+  type SelectedHistory,
+} from "./handoff.js";
 import {
   CLAUDE_PROVIDER,
   SessionCache,
   canResume,
+  canonicalDataDir,
   compatibilityKey,
+  compatibilityKeyWithHashes,
   entriesBeforeInput,
+  hashStableJson,
   missedHistory,
+  planResume,
   type SessionRecord,
 } from "./session-cache.js";
-import { CLAUDE_CODE_PROJECT_DIR_NAME, claudeConfigDir, hasNativeSession, removeNativeSession, writeSessionHistory } from "./session-jsonl.js";
+import {
+  CLAUDE_CODE_PROJECT_DIR_NAME,
+  claudeConfigDir,
+  hasNativeSessionFromRoot,
+  removeNativeSessionFromRoot,
+  writeSessionHistory,
+} from "./session-jsonl.js";
 
 export const DEFAULT_SESSION_CACHE_TTL_DAYS = 30;
+const AUTO_PRUNE_INTERVAL_MS = 15 * 60 * 1000;
+const PRUNE_TRACKER_MAX = 256;
 const sessionLockTails = new Map<string, Promise<void>>();
+const lastPruneByDir = new Map<string, { at: number; ttlMs: number }>();
 
 export { CLAUDE_CODE_PROJECT_DIR_NAME, claudeConfigDir };
 export { SessionCache, canResume, compatibilityKey, missedHistory };
@@ -50,21 +70,36 @@ export type PrepareTurnArgs = {
   config?: PrepareTurnConfig;
 };
 
+export type PrepareTurnInternalOptions = {
+  trustedRequest?: boolean;
+  canonicalRoot?: string;
+  toolSpecs?: readonly InferenceToolSpec[];
+};
+
 /**
  * Prepare one Claude Code prompt and its optional native-session continuation.
  * Claude's transcript cache remains rebuildable from the canonical handoff.
  */
 export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> {
+  return prepareTurnInternal(args);
+}
+
+/** Internal variant allowing trusted callers downstream of validateRequest to avoid redundant work. */
+export async function prepareTurnInternal(
+  args: PrepareTurnArgs,
+  internal?: PrepareTurnInternalOptions,
+): Promise<PreparedTurn> {
   if (!args || typeof args.dataDir !== "string" || !args.dataDir || typeof args.cwd !== "string" || !args.cwd) {
     throw new TypeError("prepareTurn requires dataDir and cwd paths.");
   }
   if (typeof args.authKey !== "string") throw new TypeError("prepareTurn requires a non-secret authKey fingerprint.");
   throwIfAborted(args.opts.signal);
 
+  const trustedRequest = internal?.trustedRequest === true;
   const cwd = resolve(args.cwd);
   const req = args.req;
   const opts = args.opts;
-  const content = await turnContent(req, opts);
+  const content = await turnContentInternal(req, opts, trustedRequest);
   if (!req.handoff) {
     return {
       content,
@@ -75,25 +110,42 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
   }
 
   const handoff = req.handoff;
-  validateSessionHandoff(handoff);
+  if (!trustedRequest) validateSessionHandoff(handoff);
+  const canonicalRoot = internal?.canonicalRoot ?? canonicalDataDir(args.dataDir);
   const releaseSessionLock = await acquireSessionLock(`${resolve(args.dataDir)}\u0000${handoff.sessionId}`, opts.signal);
   try {
-    const cache = new SessionCache(args.dataDir, args.config?.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS);
+    const ttlDays = args.config?.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS;
+    const cache = SessionCache.fromCanonicalRoot(canonicalRoot, ttlDays);
     const invalidate = () => cache.delete(handoff.sessionId).catch(() => args.warn?.("Session cache invalidation failed."));
-    await cache.prune().catch(() => args.warn?.("Session cache pruning failed."));
+    const now = Date.now();
+    const prevPrune = lastPruneByDir.get(cache.directory);
+    if (!prevPrune || now - prevPrune.at >= AUTO_PRUNE_INTERVAL_MS || cache.ttlMs < prevPrune.ttlMs) {
+      try {
+        await cache.prune();
+        if (lastPruneByDir.size >= PRUNE_TRACKER_MAX && !lastPruneByDir.has(cache.directory)) {
+          const oldest = lastPruneByDir.keys().next().value;
+          if (oldest !== undefined) lastPruneByDir.delete(oldest);
+        }
+        lastPruneByDir.set(cache.directory, { at: now, ttlMs: cache.ttlMs });
+      } catch {
+        args.warn?.("Session cache pruning failed.");
+      }
+    }
 
     const systemPromptHash = hash([
       args.systemPromptMode ?? "custom",
       handoff.systemPromptHash ?? "",
       req.systemPrompt ?? "",
     ].join("\u0000"));
-    const toolSpecs = opts.tools?.list() ?? handoff.tools ?? [];
-    const compatibilityFor = (cwd: string) => compatibilityKey({
+    const toolSpecs = internal?.toolSpecs ?? opts.tools?.list() ?? handoff.tools ?? [];
+    const authKeyHash = hash(args.authKey);
+    const toolsHash = hashStableJson(toolSpecs);
+    const compatibilityFor = (targetCwd: string) => compatibilityKeyWithHashes({
       model: req.model,
-      cwd,
-      authKey: args.authKey,
+      cwd: targetCwd,
+      authKeyHash,
       systemPromptHash,
-      tools: toolSpecs,
+      toolsHash,
       allowNativeTools: req.allowNativeTools === true,
       nativeConfig: args.nativeConfig,
     });
@@ -105,15 +157,15 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
     // resumes in the new cwd and commit records it only after a successful turn.
     const previousKey = baseRecord && baseRecord.cwd !== cwd ? compatibilityFor(baseRecord.cwd) : compatibility;
     const nativeTranscriptExists = baseRecord
-      ? await hasNativeSession(args.dataDir, baseRecord.nativeSessionId)
+      ? await hasNativeSessionFromRoot(canonicalRoot, baseRecord.nativeSessionId)
       : false;
-    const canUseCached = Boolean(baseRecord && nativeTranscriptExists && canResume(baseRecord, handoff, previousKey));
-    const resumedRecord = canUseCached ? baseRecord : undefined;
-    const contextWindow = isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow : args.contextWindow;
     if (baseRecord && !nativeTranscriptExists) await invalidate();
-    const historyToSend = resumedRecord
-      ? missedHistory(resumedRecord, handoff, previousKey)
-      : missedHistory(undefined, handoff);
+    const planned = baseRecord && nativeTranscriptExists
+      ? planResume(baseRecord, handoff, previousKey, true)
+      : planResume(undefined, handoff, undefined, true);
+    const resumedRecord = planned.canResume ? baseRecord : undefined;
+    const contextWindow = isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow : args.contextWindow;
+    const historyToSend = planned.historyToSend;
     const tokenCap = args.config?.handoffTokenCap;
     const historyOptions = {
       tokenCap,
@@ -122,7 +174,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       toolSpecs,
       ...(resumedRecord?.contextTokens === undefined ? {} : { contextTokens: resumedRecord.contextTokens }),
     };
-    const selected = selectHistory(handoff, historyToSend, historyOptions);
+    const selected = selectHistoryInternal(handoff, historyToSend, historyOptions, trustedRequest);
     let activeNativeId: string | undefined;
     let activeResume: string | undefined;
     let activeSessionId: string | undefined;
@@ -139,14 +191,14 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       activeContent = prependHistory(content, selected.content);
     } else if (selected.content) {
       try {
-        const written = await writeSessionHistory({ dataDir: args.dataDir, cwd, handoff, selected });
+        const written = await writeSessionHistory({ dataDir: args.dataDir, canonicalRoot, cwd, handoff, selected });
         activeNativeId = written.nativeSessionId;
         activeResume = written.nativeSessionId;
         activeContent = content;
       } catch {
         args.warn?.("Native transcript import failed. Including history in the prompt.");
         activeRecord = undefined;
-        const fresh = await makeFallbackPlan({ args, invalidate, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId: undefined });
+        const fresh = await makeFallbackPlan({ args, canonicalRoot, invalidate, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId: undefined, trustedRequest });
         activeNativeId = fresh.sessionId;
         activeSessionId = fresh.sessionId;
         activeContent = fresh.content;
@@ -166,7 +218,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
         activeRecord = undefined;
         activeResume = undefined;
         await invalidate();
-        const fresh = await makeFallbackPlan({ args, invalidate, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId });
+        const fresh = await makeFallbackPlan({ args, canonicalRoot, invalidate, content, cwd, tokenCap, contextWindow, toolSpecs, removeNativeId, trustedRequest });
         activeNativeId = fresh.sessionId;
         activeSelected = fresh.selected;
         return { content: fresh.content, sessionId: fresh.sessionId };
@@ -228,7 +280,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       try {
         if (!committed) {
           await invalidate();
-          if (activeNativeId) await removeNativeSession(args.dataDir, activeNativeId);
+          if (activeNativeId) await removeNativeSessionFromRoot(canonicalRoot, activeNativeId);
         }
       } finally {
         releaseSessionLock();
@@ -251,6 +303,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
 
 async function makeFallbackPlan(args: {
   args: PrepareTurnArgs;
+  canonicalRoot: string;
   invalidate: () => Promise<void>;
   content: ClaudeContent;
   cwd: string;
@@ -258,19 +311,20 @@ async function makeFallbackPlan(args: {
   contextWindow: number | undefined;
   toolSpecs: unknown;
   removeNativeId: string | undefined;
+  trustedRequest: boolean;
 }): Promise<{ content: ClaudeContent; sessionId: string; selected: SelectedHistory }> {
-  if (args.removeNativeId) await removeNativeSession(args.args.dataDir, args.removeNativeId);
+  if (args.removeNativeId) await removeNativeSessionFromRoot(args.canonicalRoot, args.removeNativeId);
   const handoff = args.args.req.handoff;
   if (!handoff) {
     return { content: args.content, sessionId: randomUUID(), selected: { content: "", header: "", included: [], omitted: [] } };
   }
   const allPrior = entriesBeforeInput(handoff);
-  const selected = selectHistory(handoff, allPrior, {
+  const selected = selectHistoryInternal(handoff, allPrior, {
     tokenCap: args.tokenCap,
     contextWindow: args.contextWindow,
     systemPrompt: args.args.req.systemPrompt,
     toolSpecs: args.toolSpecs,
-  });
+  }, args.trustedRequest);
   await args.invalidate();
   return {
     content: prependHistory(args.content, selected.content),
@@ -288,6 +342,7 @@ function mergeCoverage(args: {
 }): SessionRecord["coverage"] {
   if (args.inputIndex < 0) throw inferenceError("invalid_request", "The handoff input entry is missing.");
   const existing = new Map((args.previous?.coverage ?? []).map((item) => [item.id, item]));
+  const previousServed = new Set(args.previous?.served ?? []);
   const included = new Set(args.selected.included.map((entry) => entry.id));
   const result = [...(args.previous?.coverage ?? [])];
 
@@ -295,7 +350,7 @@ function mergeCoverage(args: {
     const entry = args.handoff.entries[index]!;
     if (existing.has(entry.id)) continue;
     const servedByThisProvider = entry.origin?.provider === args.provider &&
-      typeof entry.origin.runId === "string" && (args.previous?.served ?? []).includes(entry.origin.runId);
+      typeof entry.origin.runId === "string" && previousServed.has(entry.origin.runId);
     result.push({ id: entry.id, hash: entry.hash, imported: servedByThisProvider || included.has(entry.id) });
   }
 
