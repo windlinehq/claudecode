@@ -17,11 +17,11 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
-      "claudePath": { "title": "Claude executable", "type": "string", "minLength": 1 },
-      "oauthTokenEnv": { "title": "OAuth token environment variable", "type": "string", "minLength": 1 },
-      "authTokenEnv": { "title": "Auth token environment variable", "type": "string", "minLength": 1 },
-      "apiKeyEnv": { "title": "API key environment variable", "type": "string", "minLength": 1 },
-      "apiKeySecret": { "title": "API key secret reference", "type": "string", "minLength": 1 },
+      "claudePath": { "title": "Claude executable", "type": "string", "minLength": 1, "x-windline": { "setup": true } },
+      "oauthTokenEnv": { "title": "OAuth token environment variable", "type": "string", "minLength": 1, "x-windline": { "setup": true } },
+      "authTokenEnv": { "title": "Auth token environment variable", "type": "string", "minLength": 1, "x-windline": { "setup": true } },
+      "apiKeyEnv": { "title": "API key environment variable", "type": "string", "minLength": 1, "x-windline": { "setup": true } },
+      "apiKeySecret": { "title": "API key secret reference", "type": "string", "minLength": 1, "x-windline": { "setup": true } },
       "apiKey": { "title": "API key", "type": "string", "minLength": 1, "writeOnly": true },
       "baseUrl": { "title": "Anthropic API base URL", "type": "string", "minLength": 1 },
       "systemPromptMode": {

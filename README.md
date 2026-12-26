@@ -108,6 +108,12 @@ bun ../core/bin/windline.ts plugin claudecode models
 
 ## Authentication commands
 
+Run `windline plugin claudecode setup` in a terminal. Choose the existing executable, `claude` on `PATH`, or a trusted absolute path. Setup checks for Claude Code 2.1.327 or newer and can start the Claude subscription sign-in flow. An existing Windline login is reused. If you already use Claude Code outside Windline, sign in again with the same account in Windline's isolated profile.
+
+For API access, choose a variable name such as `ANTHROPIC_API_KEY` in the Windline runtime's environment or an existing `secret:<id>:<provider>` reference. Setup saves binary and credential-source changes together after confirmation. With a configured legacy `apiKey`, keep the existing source or remove it explicitly before switching. If setup saves settings for a subscription, run setup again to sign in with those settings.
+
+Use `windline plugin claudecode status` and `windline plugin claudecode models` to verify the provider. Run `windline plugin reload claudecode` if the runtime is running. If you changed a service environment variable, restart the service so it receives the new value. `setup --json` prints guidance for automation. Piped setup prints guidance without prompting. Saving from setup requires a Core version with CLI setup configuration support.
+
 ```sh
 bun ../core/bin/windline.ts plugin claudecode login
 bun ../core/bin/windline.ts plugin claudecode status

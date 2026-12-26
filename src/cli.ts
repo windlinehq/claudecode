@@ -1,4 +1,5 @@
 import { copyClaudeConfig } from "./auth.js";
+import { ClaudeCodeError } from "./errors.js";
 import type { CliDocSpec, ModelInfo, PluginCliHost, PluginContext } from "@windline/sdk";
 
 export interface CliActions {
@@ -9,11 +10,12 @@ export interface CliActions {
   migrateSecrets?(): Promise<void>;
 }
 
-type CliCommand = "login" | "logout" | "status" | "models" | "copy-config" | "migrate-secrets";
+type CliCommand = "setup" | "login" | "logout" | "status" | "models" | "copy-config" | "migrate-secrets";
 
-const commands: readonly CliCommand[] = ["login", "logout", "status", "models", "copy-config", "migrate-secrets"];
+const commands: readonly CliCommand[] = ["setup", "login", "logout", "status", "models", "copy-config", "migrate-secrets"];
 const copyUsage = "windline plugin claudecode copy-config [--force] [source-path]";
 const usage = `Usage
+  windline plugin claudecode setup [--json]
   windline plugin claudecode migrate-secrets
   windline plugin claudecode login
   windline plugin claudecode logout [--json]
@@ -37,6 +39,9 @@ export const claudeCodeCliDoc: CliDocSpec = {
     {
       title: "Catalog & setup",
       commands: [
+        { name: "setup", hint: "Check the executable and set up authentication", flags: [
+          { flag: "--json", hint: "Print setup guidance as JSON" },
+        ], tip: "Run in a terminal to configure Claude Code or sign in to Claude." },
         { name: "models", hint: "List available Claude Code models", args: "[--json]" },
         { name: "copy-config", hint: "Copy .claude.json into the isolated home", args: "[--force] [source-path]" },
         { name: "migrate-secrets", hint: "Migrate the isolated login to secret storage" },
@@ -56,7 +61,8 @@ function err(cli: PluginCliHost | undefined, line: string): void {
 }
 
 function printFallbackHelp(cli: PluginCliHost | undefined, command?: CliCommand): void {
-  if (command === "login") out(cli, "Usage\n  windline plugin claudecode login");
+  if (command === "setup") out(cli, "Usage\n  windline plugin claudecode setup [--json]");
+  else if (command === "login") out(cli, "Usage\n  windline plugin claudecode login");
   else if (command === "logout") out(cli, "Usage\n  windline plugin claudecode logout [--json]");
   else if (command === "status") out(cli, "Usage\n  windline plugin claudecode status [--json]");
   else if (command === "models") out(cli, "Usage\n  windline plugin claudecode models [--json]");
@@ -145,7 +151,7 @@ function runtimeFailure(cli: PluginCliHost | undefined, error: unknown): number 
   if (cli?.isCancelled(error)) return cli.printError(error);
   const text = errorText(error);
   err(cli, cli?.ui.color ? cli.ui.pc.red(cli.terminalLine(text)) : text);
-  return 1;
+  return error instanceof ClaudeCodeError && error.inferenceError.code === "cancelled" ? 130 : 1;
 }
 
 /**
@@ -156,6 +162,7 @@ function runtimeFailure(cli: PluginCliHost | undefined, error: unknown): number 
 export function registerCli(
   context: PluginContext,
   actions: CliActions,
+  setup?: (args: readonly string[]) => Promise<number>,
 ): (args: readonly string[], cli?: PluginCliHost) => Promise<number> {
   if (context.name !== "windline-claudecode") {
     throw new Error(`Claude Code CLI cannot register for plugin ${JSON.stringify(context.name)}.`);
@@ -225,6 +232,10 @@ export function registerCli(
     const [command, ...rest] = args;
     if (!commands.includes(command as CliCommand)) {
       return usageFailure(cli, `Unknown Claude Code command "${command}".`, []);
+    }
+    if (command === "setup") {
+      if (setup) return setup(rest);
+      return usageFailure(cli, "Setup is unavailable in this invocation.", ["setup"]);
     }
 
     if (command === "migrate-secrets") {

@@ -1,9 +1,8 @@
 import { BUILTIN_TOOL_NAMES } from "@anthropic-ai/claude-agent-sdk";
 import type { ConfigDetails, ConfigExtension, ConfigRecord } from "@windline/sdk";
-import type { ClaudeCodeConfig } from "./auth.js";
+import { AUTH_FIELDS, type ClaudeCodeConfig } from "./auth.js";
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
-const AUTH_FIELDS = ["oauthTokenEnv", "authTokenEnv", "apiKeyEnv", "apiKeySecret", "apiKey"] as const;
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");

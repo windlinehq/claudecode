@@ -4,7 +4,8 @@ import {
   type PluginRunInvocation,
 } from "@windline/sdk";
 import { authStatus, runAuthCommand } from "./auth.js";
-import { registerCli } from "./cli.js";
+import { claudeCodeCliDoc, registerCli } from "./cli.js";
+import { runSetup } from "./setup.js";
 import { configExtension } from "./config.js";
 import { ClaudeCodeRuntime } from "./runtime.js";
 
@@ -82,13 +83,23 @@ export default {
       return 1;
     }
     const { context, args, cli } = invocation;
+    const status = () => current.login.use(() => authStatus(context, context.config.get()), "status");
+    const login = async () => {
+      await current.login.use(async () => {
+        await runAuthCommand(context, context.config.get(), "login");
+        return 0;
+      }, "login");
+    };
     const runCli = registerCli(context, {
-      status: () => current.login.use(() => authStatus(context, context.config.get()), "status"),
-      login: () => current.login.use(async () => { await runAuthCommand(context, context.config.get(), "login"); return 0; }, "login").then(() => {}),
+      status,
+      login,
       logout: () => current.login.use(async () => { await runAuthCommand(context, context.config.get(), "logout"); return 0; }, "logout").then(() => {}),
       models: () => current.login.use(() => current.cliModels(), "models"),
       migrateSecrets: () => current.login.use(async () => 0, "migrate-secrets").then(() => {}),
-    });
+    }, params => runSetup(invocation, params, claudeCodeCliDoc, {
+      signedIn: async () => (await status()).isolatedLogin === true,
+      login,
+    }));
     return runCli(args, cli);
   },
 };

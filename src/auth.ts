@@ -39,6 +39,8 @@ export type AuthResolution = {
 
 export type AuthCommand = "login" | "logout";
 
+export const AUTH_FIELDS = ["oauthTokenEnv", "authTokenEnv", "apiKeyEnv", "apiKeySecret", "apiKey"] as const;
+
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const AUTH_STATUS_TIMEOUT_MS = 15_000;
 const AUTH_STATUS_KILL_GRACE_MS = 1_000;
@@ -74,8 +76,10 @@ function sha256(value: string): string {
 }
 
 function sourceCount(config: ClaudeCodeConfig): number {
-  return [config.oauthTokenEnv, config.authTokenEnv, config.apiKeyEnv, config.apiKeySecret, config.apiKey]
-    .filter((value) => typeof value === "string" && value.length > 0).length;
+  return AUTH_FIELDS.filter(field => {
+    const value = config[field];
+    return typeof value === "string" && value.length > 0;
+  }).length;
 }
 
 export function validateBaseUrl(value: string | undefined): string | undefined {
@@ -451,9 +455,28 @@ export async function runAuthCommand(context: PluginContext, config: ClaudeCodeC
       env,
       stdio: command === "login" ? "inherit" : ["ignore", "ignore", "inherit"],
     });
-    child.once("error", () => reject(new ClaudeCodeError("provider_unavailable", "Could not start the Claude authentication command.")));
-    child.once("close", (code) => {
-      if (code === 0) resolve();
+    let interrupted = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const interrupt = () => {
+      if (interrupted) return;
+      interrupted = true;
+      child.kill("SIGINT");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), AUTH_STATUS_KILL_GRACE_MS);
+    };
+    const cleanup = () => {
+      process.removeListener("SIGINT", interrupt);
+      if (killTimer) clearTimeout(killTimer);
+    };
+    if (command === "login") process.on("SIGINT", interrupt);
+    child.once("error", () => {
+      cleanup();
+      reject(new ClaudeCodeError("provider_unavailable", "Could not start the Claude authentication command."));
+    });
+    child.once("close", (code, signal) => {
+      cleanup();
+      if (command === "login" && (interrupted || signal === "SIGINT")) {
+        reject(new ClaudeCodeError("cancelled", "Claude Code login was cancelled."));
+      } else if (code === 0) resolve();
       else reject(new ClaudeCodeError("provider_error", `Claude authentication command exited with code ${String(code)}.`));
     });
   });
