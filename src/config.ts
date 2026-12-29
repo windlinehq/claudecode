@@ -1,4 +1,3 @@
-import { BUILTIN_TOOL_NAMES } from "@anthropic-ai/claude-agent-sdk";
 import type { ConfigDetails, ConfigExtension, ConfigRecord } from "@windline/sdk";
 import { AUTH_FIELDS, type ClaudeCodeConfig } from "./auth.js";
 

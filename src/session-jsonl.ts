@@ -4,7 +4,15 @@ import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { ContextHandoff, HandoffEntry, HandoffEntryPart, ToolResultPart } from "@windline/sdk";
 import { renderHistoryEntry, type SelectedHistory } from "./handoff.js";
-import { canonicalDataDir, CLAUDE_PROVIDER, directoryChainFrom } from "./session-cache.js";
+import {
+  canonicalDataDir,
+  CLAUDE_PROVIDER,
+  directoryChainFrom,
+  errorCode,
+  ignoreMissing,
+  isSafeDirectoryChain as hasSafeDirectoryChain,
+  isUuid,
+} from "./session-cache.js";
 
 export const CLAUDE_CODE_PROJECT_DIR_NAME = "windline";
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
@@ -26,10 +34,6 @@ export type WrittenSession = { nativeSessionId: string; path: string };
 
 export function claudeConfigDir(dataDir: string): string {
   return join(canonicalDataDir(dataDir), "sessions", "claude-home");
-}
-
-export function claudeProjectDirName(): string {
-  return CLAUDE_CODE_PROJECT_DIR_NAME;
 }
 
 export function nativeSessionPath(dataDir: string, nativeSessionId: string): string {
@@ -487,19 +491,6 @@ async function ensureDirectory(path: string, root?: string): Promise<void> {
   }
 }
 
-async function hasSafeDirectoryChain(path: string, root?: string): Promise<boolean> {
-  const components = directoryChainFrom(path, root);
-  for (let i = 0; i < components.length; i += 1) {
-    try {
-      const stat = await lstat(components[i]!);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-    } catch {
-      return false;
-    }
-  }
-  return true;
-}
-
 async function syncDirectory(path: string): Promise<void> {
   let handle;
   try {
@@ -522,17 +513,4 @@ function safeJson(value: unknown): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isUuid(value: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
-}
-
-function errorCode(error: unknown): unknown {
-  if ((typeof error !== "object" && typeof error !== "function") || error === null) return undefined;
-  return (error as { code?: unknown }).code;
-}
-
-function ignoreMissing(error: unknown): void {
-  if (errorCode(error) !== "ENOENT") throw error;
 }

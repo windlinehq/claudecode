@@ -54,10 +54,6 @@ export function isValidBase64(value: unknown): value is string {
   return BASE64_CHARS.test(value);
 }
 
-function isBase64(value: unknown): value is string {
-  return isValidBase64(value);
-}
-
 function isMimeType(value: unknown): value is string {
   return typeof value === "string" && MIME_TYPE.test(value);
 }
@@ -75,7 +71,7 @@ function validateToolResultPart(value: unknown): void {
   if (value.type === "text") {
     if (typeof value.text !== "string") invalidRequest();
   } else if (value.type === "image") {
-    if (!isBase64(value.data) || !isMimeType(value.mimeType)) invalidRequest();
+    if (!isValidBase64(value.data) || !isMimeType(value.mimeType)) invalidRequest();
   } else if (value.type === "resource") {
     if (!isString(value.uri)) invalidRequest();
     if (value.text !== undefined && typeof value.text !== "string") invalidRequest();
@@ -100,7 +96,7 @@ function validateMessagePart(value: unknown, handoff: boolean): void {
       return;
     case "image":
     case "file":
-      if (handoff || !isBase64(value.data) || !isMimeType(value.mimeType)) invalidRequest();
+      if (handoff || !isValidBase64(value.data) || !isMimeType(value.mimeType)) invalidRequest();
       if (value.name !== undefined && typeof value.name !== "string") invalidRequest();
       return;
     case "attachment_ref":

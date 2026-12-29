@@ -525,11 +525,6 @@ function estimateNewInput(handoff: ContextHandoff): number {
   return tokens;
 }
 
-function fits(content: string, tokenBudget: number): boolean {
-  const bytes = Buffer.byteLength(content, "utf8");
-  return bytes <= MAX_HISTORY_BYTES && estimateTokens(content) <= tokenBudget;
-}
-
 function estimateTokens(text: string): number {
   return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
 }

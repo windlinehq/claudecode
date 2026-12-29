@@ -242,13 +242,13 @@ export class ClaudeCodeRuntime {
   async open(context: PluginContext): Promise<void> {
     this.context = context;
     this.config = context.config.get() as ClaudeCodeConfig;
-    this.validateConfig(this.config);
+    validateClaudeCodeConfig(this.config);
     this.login = new NativeLogin(context, ["sessions", "claude-home", ".credentials.json"], hasExplicitAuth(this.config));
     await this.ensureRuntimeDirectories(context.dataDir);
     this.canonicalRoot = canonicalDataDir(context.dataDir);
     this.stopConfigChange = context.config.onChange((next) => {
       this.config = next as ClaudeCodeConfig;
-      this.validateConfig(this.config);
+      validateClaudeCodeConfig(this.config);
       this.configGeneration += 1;
       this.modelCache = undefined;
     });
@@ -307,10 +307,6 @@ export class ClaudeCodeRuntime {
       listModels: (call) => this.listModels(call),
       run: (call, req, opts) => this.run(call, req, opts),
     });
-  }
-
-  private validateConfig(config: ClaudeCodeConfig): void {
-    validateClaudeCodeConfig(config);
   }
 
   private nativeToolNames(options = this.runtimeOptions()): string[] {

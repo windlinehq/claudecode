@@ -403,10 +403,6 @@ export function isImportableEntry(entry: HandoffEntry): boolean {
   return true;
 }
 
-export function isReadableCompaction(entry: HandoffEntry): boolean {
-  return entry.parts.some((part) => part.type === "compaction" && typeof part.summary === "string" && part.summary.length > 0);
-}
-
 function wasServedByClaudeSet(servedSet: ReadonlySet<string>, entry: HandoffEntry): boolean {
   return entry.origin?.provider === CLAUDE_PROVIDER && typeof entry.origin.runId === "string" && servedSet.has(entry.origin.runId);
 }
@@ -499,7 +495,7 @@ function hash(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-function isUuid(value: string): boolean {
+export function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
@@ -571,7 +567,7 @@ async function isSafeDirectory(path: string): Promise<boolean> {
   }
 }
 
-async function isSafeDirectoryChain(path: string, root?: string): Promise<boolean> {
+export async function isSafeDirectoryChain(path: string, root?: string): Promise<boolean> {
   const chain = directoryChainFrom(path, root);
   for (let i = 0; i < chain.length; i += 1) {
     if (!(await isSafeDirectory(chain[i]!))) return false;
@@ -583,11 +579,11 @@ function isMissing(error: unknown): boolean {
   return errorCode(error) === "ENOENT";
 }
 
-function ignoreMissing(error: unknown): void {
+export function ignoreMissing(error: unknown): void {
   if (!isMissing(error)) throw error;
 }
 
-function errorCode(error: unknown): unknown {
+export function errorCode(error: unknown): unknown {
   if ((typeof error !== "object" && typeof error !== "function") || error === null) return undefined;
   return (error as { code?: unknown }).code;
 }
